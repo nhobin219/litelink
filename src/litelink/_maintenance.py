@@ -714,10 +714,10 @@ class Maintenance:
         # Read through the table, as every read of it is — so the rows come out
         # typed as a scan types them — one row group at a time: `input_slices`
         # names each row group's offsets, and the scan's statistics skip the
-        # rest of the file. Not pyiceberg's batch reader, which casts each
-        # filtered batch to large types — and pyarrow up to 25.0.1 aborts the
-        # process casting a filtered map column (apache/arrow#51029, fixed for
-        # 26.0.0).
+        # rest of the file. `scan_range` restores types without pyiceberg's
+        # projection, which loses collection validity (#238). Its batch reader
+        # also casts filtered maps through Arrow's unsafe path before 26.0.0
+        # (apache/arrow#51029); the shared null-aware cast rebuilds them instead.
         #
         # Each slice in OFFSET order before it is split, so an input larger
         # than a row group — a seal bigger than `target_row_group_size`, or a

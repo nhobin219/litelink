@@ -23,6 +23,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from pyarrow.fs import FileSelector, FileSystem, FileType
 from pyiceberg.catalog import METADATA_LOCATION, Catalog
 from pyiceberg.catalog.sql import IcebergTables, SqlCatalog
@@ -39,6 +41,7 @@ from pyiceberg.table import Table as IcebergTable
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import EMPTY_DICT
 
+from litelink._arrow import _cast_to
 from litelink._fs import fsync
 from litelink._predicates import offset_below, offset_in
 from litelink._s3 import S3Options
@@ -48,7 +51,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
     from datetime import datetime
 
-    import pyarrow as pa
     from pyiceberg.io import FileIO, InputStream
     from pyiceberg.manifest import DataFile as IcebergDataFile
     from pyiceberg.schema import Schema
@@ -792,7 +794,6 @@ def published_shape(
 ) -> PublishedShape | None:
     """What the published table at `prefix` records about its log's shape,
     read from the bucket alone — or None when there is no table."""
-    import pyarrow as pa
 
     io = shared_file_io(options.resolved().catalog_properties(), prefix)
     location = _published_location(io, layout, prefix)
@@ -828,7 +829,6 @@ OFFSET_COLUMN = "litelink_offset"
 def narrow(field: pa.Field) -> pa.Field:
     """`field` with pyiceberg's `large_*` Arrow types narrowed to the plain
     ones, recursively, and no metadata."""
-    import pyarrow as pa
 
     def narrow_type(kind: pa.DataType) -> pa.DataType:
         if pa.types.is_large_string(kind):
@@ -2226,7 +2226,47 @@ class LogTable:
         self._commit(expire)
 
     def scan_range(self, start: int, end: int) -> pa.Table:
-        return self._table.scan(row_filter=offset_in(start, end)).to_arrow()
+        """Read a staging offset slice without Iceberg's Arrow projection.
+
+        PyIceberg 0.12 rebuilds lists/maps of structs without their null mask,
+        persisting null collections as empty ones on compaction (#238). I17's
+        parent validity must survive every nesting level. Plan against the
+        pinned snapshot, then restore native Parquet batches with the same
+        null-aware cast as the read edge. Log schemas are immutable (§9) and
+        retention removes whole files (§8), so no field evolution or row
+        deletes need applying here. Offset filters still prune row groups;
+        the caller bounds the slice by an input row group's extent (§6).
+        """
+        schema = schema_to_pyarrow(self._table.schema(), include_field_ids=False)
+        scan = self._table.scan(row_filter=offset_in(start, end))
+        tables = []
+        for task in scan.plan_files():
+            native = pq.read_table(
+                task.file.file_path,
+                # These are individual files in an unpartitioned log. A
+                # caller's `key=value` ancestor is not a Hive partition.
+                partitioning=None,
+                filters=[
+                    ("litelink_offset", ">=", start),
+                    ("litelink_offset", "<", end),
+                ],
+            )
+            # Parquet retains nested types and required children. Keep its
+            # physical widths as Iceberg's projection does: widening strings
+            # changes the byte budget and hence compaction's row-group cuts.
+            target = pa.schema(
+                [
+                    field.with_type(native.schema.field(field.name).type)
+                    for field in schema
+                ]
+            )
+            tables.append(_cast_to(native.to_reader(), target).read_all())
+
+        return (
+            pa.concat_tables(tables, promote_options="permissive")
+            if tables
+            else schema.empty_table()
+        )
 
     def ensure_metadata_properties(self) -> None:
         """Apply the metadata-retention properties to a table that predates them."""

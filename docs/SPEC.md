@@ -1354,6 +1354,17 @@ between inputs, never inside one that fits, so their offset ranges stay disjoint
 Only the staging table is compacted. The output reaches the published table later, as an
 ordinary file `publish` pushes (§5).
 
+Compaction preserves the complete value at each offset, including null versus empty
+collections at every nesting depth (I17). Iceberg plans the source files against the
+current snapshot; native Parquet offset filters prune row groups, and the same
+null-aware Arrow cast as §7 restores the declared fields while retaining native
+Parquet widths, so the row-group byte budget stays consistent. PyIceberg 0.12's Arrow
+projection reconstructs lists and maps of structs without their validity mask (#238),
+so it cannot supply rewrite inputs. Log schemas are immutable (§9), and
+retention and truncation remove whole files (§8); there is no schema evolution or
+row-delete projection to apply. Sealing constructs typed arrays from the buffer;
+publishing copies those Parquet bytes and swaps whole files, without this projection.
+
 Using the offset range as the filter is what makes this safe without partitions: the
 predicate selects exactly the source files and nothing else, because no other file overlaps
 that range.

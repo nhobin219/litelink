@@ -11,6 +11,11 @@ minor version carries breaking changes.
 
 ### Fixed
 
+- Preserve null versus empty lists and maps of structs during compaction,
+  recursively through nested collections and structs ([#238](https://github.com/nhobin219/litelink/issues/238)).
+  Read native Parquet arrays with the shared null-aware cast, preserving physical
+  widths and each offset's complete value. Nonbreaking patch for
+  0.15; no API, on-disk schema, dependency or consumer pin change.
 - Round-trip null structs with non-nullable children through buffered, sealed and
   published scans, including nested structs and structs in lists and maps (#236).
   Work around Arrow's parent-blind nullability cast while preserving declared
