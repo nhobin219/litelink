@@ -439,8 +439,8 @@ def test_merging_a_loads_tail_reads_it_a_row_group_at_a_time(
         read: list[int] = []
         scan_range = litelink._table.LogTable.scan_range
 
-        def spy(self: Any, start: int, end: int) -> pa.Table:
-            got = scan_range(self, start, end)
+        def spy(self: Any, start: int, end: int, schema: pa.Schema) -> pa.Table:
+            got = scan_range(self, start, end, schema)
             read.append(got.nbytes)
 
             return got

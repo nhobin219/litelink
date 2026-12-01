@@ -728,11 +728,17 @@ class Maintenance:
         # whole on every step after.
         slices = [s for f in run for s in input_slices(f)]
 
+        # One read of the declared schema for the whole merge: the output is
+        # written in one schema, and an input that predates a column a 0.5
+        # release added must come back in it too (§9).
+        schema = self._buffer.shape().table
+
         def read(lo: int, hi: int) -> list[pa.RecordBatch]:
-            return table.scan_range(lo, hi).sort_by("litelink_offset").to_batches()
+            return (
+                table.scan_range(lo, hi, schema).sort_by("litelink_offset").to_batches()
+            )
 
         head = read(*slices[0])
-        schema = head[0].schema if head else table.scan_range(*slices[0]).schema
         inputs = itertools.chain([head], (read(lo, hi) for lo, hi in slices[1:]))
         del head  # held by `inputs` only until it moves past it
 

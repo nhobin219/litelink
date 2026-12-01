@@ -13,11 +13,14 @@ minor version carries breaking changes.
 
 - Preserve null versus empty lists and maps of structs during compaction,
   recursively through nested collections and structs ([#238](https://github.com/nhobin219/litelink/issues/238)).
-  Read native Parquet arrays with the shared null-aware cast, preserving physical
-  widths and each offset's complete value. Nonbreaking patch for
+  Read native Parquet arrays with the shared null-aware cast to the declared
+  schema, preserving its widths and each offset's complete value. A file that
+  predates a column a 0.5 release's `add_column` added still compacts, the
+  column reading null as it does in a scan. Nonbreaking patch for
   0.15; no API, on-disk schema, dependency or consumer pin change.
 - Round-trip null structs with non-nullable children through buffered, sealed and
-  published scans, including nested structs and structs in lists and maps (#236).
+  published scans, including nested structs and structs in lists and maps
+  ([#236](https://github.com/nhobin219/litelink/issues/236)).
   Work around Arrow's parent-blind nullability cast while preserving declared
   types and required children on present parents. No API or on-disk change;
   this fix ships as a patch and requires no consumer pin change within 0.15.

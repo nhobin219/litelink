@@ -118,3 +118,16 @@ def _cast_column(array: pa.Array, field: pa.Field) -> pa.Array:
         return pc.take(result, indices)
 
     return result
+
+
+def _absent(type_: pa.DataType, rows: int) -> pa.Array:
+    """`rows` nulls of `type_`, for a column a file predates (SPEC §9).
+
+    `pa.nulls` leaves required children null under the null parent, and the
+    Parquet writer refuses those whatever the parent's validity. Built from a
+    Python null instead, the children hold placeholder values, which the
+    writer accepts; taking that one value repeats it without a per-row
+    conversion. Verified on Arrow 21.0.0, 25.0.1 and 26.0.1, including nested
+    required structs, maps, timestamps and decimals.
+    """
+    return pa.array([None], type=type_).take(pa.repeat(pa.scalar(0, pa.int64()), rows))

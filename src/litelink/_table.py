@@ -41,7 +41,7 @@ from pyiceberg.table import Table as IcebergTable
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import EMPTY_DICT
 
-from litelink._arrow import _cast_to
+from litelink._arrow import _absent, _cast_to
 from litelink._fs import fsync
 from litelink._predicates import offset_below, offset_in
 from litelink._s3 import S3Options
@@ -2225,19 +2225,30 @@ class LogTable:
 
         self._commit(expire)
 
-    def scan_range(self, start: int, end: int) -> pa.Table:
-        """Read a staging offset slice without Iceberg's Arrow projection.
+    def scan_range(self, start: int, end: int, schema: pa.Schema) -> pa.Table:
+        """Read a staging offset slice as `schema`, without Iceberg's Arrow
+        projection.
 
         PyIceberg 0.12 rebuilds lists/maps of structs without their null mask,
         persisting null collections as empty ones on compaction (#238). I17's
         parent validity must survive every nesting level. Plan against the
         pinned snapshot, then restore native Parquet batches with the same
-        null-aware cast as the read edge. Log schemas are immutable (§9) and
-        retention removes whole files (§8), so no field evolution or row
-        deletes need applying here. Offset filters still prune row groups;
-        the caller bounds the slice by an input row group's extent (§6).
+        null-aware cast as the read edge. Retention removes whole files (§8),
+        so no row deletes need applying here. Offset filters still prune row
+        groups; the caller bounds the slice by an input row group's extent (§6).
+
+        `schema` is the log's declared table schema, which the caller reads
+        once per compaction: every slice of one merge must come back in one
+        schema, because the output file is written in the first slice's. The
+        declared types are the widths sealing writes, so the row-group byte
+        budget matches the native files; Iceberg's canonical large types would
+        widen strings and move compaction's row-group cuts. Logs are immutable (§9), but a 0.5
+        release's `add_column` could widen one in place, and its older files
+        lack the added (always nullable) columns. Each file is aligned to the
+        declared schema as reads align it: a column a file predates reads null
+        (§9). Columns match by name, since 0.5 only ever added columns, never
+        renamed or dropped them.
         """
-        schema = schema_to_pyarrow(self._table.schema(), include_field_ids=False)
         scan = self._table.scan(row_filter=offset_in(start, end))
         tables = []
         for task in scan.plan_files():
@@ -2251,22 +2262,21 @@ class LogTable:
                     ("litelink_offset", "<", end),
                 ],
             )
-            # Parquet retains nested types and required children. Keep its
-            # physical widths as Iceberg's projection does: widening strings
-            # changes the byte budget and hence compaction's row-group cuts.
-            target = pa.schema(
+            # Parquet retains nested types and required children; the cast
+            # restores declared types and nullability around null parents.
+            aligned = pa.Table.from_arrays(
                 [
-                    field.with_type(native.schema.field(field.name).type)
+                    native.column(field.name)
+                    if field.name in native.column_names
+                    else _absent(field.type, native.num_rows)
                     for field in schema
-                ]
+                ],
+                names=schema.names,
             )
-            tables.append(_cast_to(native.to_reader(), target).read_all())
+            restored = _cast_to(aligned.to_reader(), schema).read_all()
+            tables.append(pa.Table.from_arrays(restored.columns, schema=schema))
 
-        return (
-            pa.concat_tables(tables, promote_options="permissive")
-            if tables
-            else schema.empty_table()
-        )
+        return pa.concat_tables(tables) if tables else schema.empty_table()
 
     def ensure_metadata_properties(self) -> None:
         """Apply the metadata-retention properties to a table that predates them."""
