@@ -1496,6 +1496,16 @@ happens in Python and costs roughly 100 ms per scan, growing with file count (me
 at 20 files, 402 ms at 180). Read throughput is comparable, since both go through C++
 Parquet readers, but the planning overhead is paid on every hot-path query.
 
+The Arrow edge restores declared column types and nested field nullability after
+DuckDB reads them. A required child is required only when its parent exists (I17):
+a null struct remains null, including inside lists, maps and other structs. Arrow's
+cast checks required children under null parents too
+([apache/arrow#50515](https://github.com/apache/arrow/issues/50515)), so the edge
+casts present parents recursively and restores null parents with null take indices.
+It preserves the declared schema rather than making required children nullable.
+Conversion stays lazy, one batch at a time; filtering and taking nested null parents
+allocate within that batch.
+
 ### The read path's extensions are downloaded, not bundled
 
 Of the DuckDB extensions a read touches, only `parquet` is compiled into the wheel. Verified

@@ -7,6 +7,16 @@ rather than restates it.
 This project follows [Semantic Versioning](https://semver.org/). Before 1.0 the
 minor version carries breaking changes.
 
+## Unreleased
+
+### Fixed
+
+- Round-trip null structs with non-nullable children through buffered, sealed and
+  published scans, including nested structs and structs in lists and maps (#236).
+  Work around Arrow's parent-blind nullability cast while preserving declared
+  types and required children on present parents. No API or on-disk change;
+  this fix ships as a patch and requires no consumer pin change within 0.15.
+
 ## 0.15.0 — 2026-11-24
 
 ### Added
