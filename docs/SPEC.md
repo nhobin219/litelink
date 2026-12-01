@@ -1354,6 +1354,23 @@ between inputs, never inside one that fits, so their offset ranges stay disjoint
 Only the staging table is compacted. The output reaches the published table later, as an
 ordinary file `publish` pushes (§5).
 
+Compaction preserves the complete value at each offset, including null versus empty
+collections at every nesting depth (I17). Iceberg plans the source files against the
+current snapshot; native Parquet offset filters prune row groups, and the same
+null-aware Arrow cast as §7 restores the log's declared schema, read once per merge.
+The declared types are the widths sealing writes, so the row-group byte budget stays
+consistent, and every slice of a merge comes back in the one schema its output is
+written in. PyIceberg 0.12's Arrow projection reconstructs lists and maps of structs
+without their validity mask ([#238](https://github.com/nhobin219/litelink/issues/238)),
+so it cannot supply rewrite inputs. Retention and truncation remove whole files (§8),
+so there is no row-delete projection to apply. Log schemas are immutable (§9), with one
+exception compaction must still read: a log a 0.5 release widened with `add_column`
+holds files that predate a column. Each input file is aligned to the declared schema
+as reads align it, by name, the column it predates reading null. That null's required
+children hold placeholder values, because the Parquet writer refuses a null required
+child even under a null parent. Sealing constructs typed arrays from the buffer;
+publishing copies those Parquet bytes and swaps whole files, without this projection.
+
 Using the offset range as the filter is what makes this safe without partitions: the
 predicate selects exactly the source files and nothing else, because no other file overlaps
 that range.
@@ -1495,6 +1512,17 @@ union then run in one engine. `table.scan().to_arrow()` is not used: its query p
 happens in Python and costs roughly 100 ms per scan, growing with file count (measured: 94 ms
 at 20 files, 402 ms at 180). Read throughput is comparable, since both go through C++
 Parquet readers, but the planning overhead is paid on every hot-path query.
+
+The Arrow edge restores declared column types and nested field nullability after
+DuckDB reads them. A required child is required only when its parent exists (I17):
+a null struct remains null, including inside lists, maps and other structs. Arrow's
+cast checks required children under null parents too
+([apache/arrow#50515](https://github.com/apache/arrow/issues/50515)), so the edge
+casts present parents recursively and restores null parents with null take indices.
+It preserves the declared schema rather than making required children nullable
+([#236](https://github.com/nhobin219/litelink/issues/236)).
+Conversion stays lazy, one batch at a time; filtering and taking nested null parents
+allocate within that batch.
 
 ### The read path's extensions are downloaded, not bundled
 
@@ -1902,7 +1930,8 @@ and replayed on recovery, because the Iceberg commits and the SQLite writes cann
 atomic. `rename_column` and `drop_column` were specified and never built. All three are gone.
 A log a 0.5 release left mid-`add_column` is refused, naming the release that can finish it,
 and a log a 0.5 release widened stays readable: the rollup and the reader already treat a
-file that predates a column as holding NULLs, with unknown statistics.
+file that predates a column as holding NULLs, with unknown statistics. Compaction aligns
+such a file the same way when it rewrites it (§6).
 
 ## 10. Invariants
 

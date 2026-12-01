@@ -714,10 +714,10 @@ class Maintenance:
         # Read through the table, as every read of it is — so the rows come out
         # typed as a scan types them — one row group at a time: `input_slices`
         # names each row group's offsets, and the scan's statistics skip the
-        # rest of the file. Not pyiceberg's batch reader, which casts each
-        # filtered batch to large types — and pyarrow up to 25.0.1 aborts the
-        # process casting a filtered map column (apache/arrow#51029, fixed for
-        # 26.0.0).
+        # rest of the file. `scan_range` restores types without pyiceberg's
+        # projection, which loses collection validity (#238). Its batch reader
+        # also casts filtered maps through Arrow's unsafe path before 26.0.0
+        # (apache/arrow#51029); the shared null-aware cast rebuilds them instead.
         #
         # Each slice in OFFSET order before it is split, so an input larger
         # than a row group — a seal bigger than `target_row_group_size`, or a
@@ -728,11 +728,17 @@ class Maintenance:
         # whole on every step after.
         slices = [s for f in run for s in input_slices(f)]
 
+        # One read of the declared schema for the whole merge: the output is
+        # written in one schema, and an input that predates a column a 0.5
+        # release added must come back in it too (§9).
+        schema = self._buffer.shape().table
+
         def read(lo: int, hi: int) -> list[pa.RecordBatch]:
-            return table.scan_range(lo, hi).sort_by("litelink_offset").to_batches()
+            return (
+                table.scan_range(lo, hi, schema).sort_by("litelink_offset").to_batches()
+            )
 
         head = read(*slices[0])
-        schema = head[0].schema if head else table.scan_range(*slices[0]).schema
         inputs = itertools.chain([head], (read(lo, hi) for lo, hi in slices[1:]))
         del head  # held by `inputs` only until it moves past it
 

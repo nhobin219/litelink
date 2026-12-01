@@ -8,13 +8,17 @@ were separate and disagreed.
 
 from __future__ import annotations
 
+from dataclasses import replace
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import litelink
-from litelink import LogConfig
+from litelink import DuckDBPolicy, LogConfig
+from litelink._read import _cast_to
 from litelink._types import column_type, validate_schema
 from tests.conftest import sqlite_backend
 
@@ -89,6 +93,238 @@ def test_carried_types_survive_a_round_trip(tmp_path: Path, type_: pa.DataType) 
         log.seal(flush=True)
 
         assert log.scan().read_all()["c"].to_pylist() == expected, "from table"
+
+
+@pytest.mark.parametrize("read", ["scan", "projection", "sql", "query_once"])
+@pytest.mark.parametrize("tier", ["buffer", "sealed", "published"])
+@pytest.mark.parametrize(
+    "shape", ["struct", "nested", "nullable_nested", "list", "map"]
+)
+@pytest.mark.parametrize("parents", ["null", "mixed", "present"])
+def test_required_children_under_null_structs_round_trip(
+    tmp_path: Path, tier: str, shape: str, parents: str, read: str
+) -> None:
+    leaf = pa.struct([pa.field("x", pa.int64(), nullable=False)])
+    type_ = leaf
+    values: list[object] = [None, {"x": 7}, None, {"x": 19}]
+    if shape == "nested":
+        type_ = pa.struct([pa.field("inner", leaf, nullable=False)])
+        values = [None, {"inner": {"x": 7}}, None, {"inner": {"x": 19}}]
+    elif shape == "nullable_nested":
+        type_ = pa.struct([pa.field("inner", leaf)])
+        values = [None, {"inner": {"x": 7}}, {"inner": None}, {"inner": {"x": 19}}]
+    elif shape == "list":
+        type_ = pa.list_(leaf)
+        values = [None, [None, {"x": 7}], [None], [{"x": 19}]]
+    elif shape == "map":
+        type_ = pa.map_(pa.string(), leaf)
+        values = [None, {"a": None, "b": {"x": 7}}, {"a": None}, {"b": {"x": 19}}]
+
+    if parents == "null":
+        values = [values[0], values[2]]
+    elif parents == "present":
+        values = [values[1], values[3]]
+        if shape == "list":
+            values = [[{"x": 7}], [{"x": 19}]]
+        elif shape == "map":
+            values = [{"b": {"x": 7}}, {"b": {"x": 19}}]
+
+    schema = pa.schema([pa.field("s", type_)])
+    rows = [{"s": value} for value in values]
+    expected = pa.Table.from_pylist(rows, schema=schema)
+    config = LogConfig(staging_retention=timedelta(0), target_compact_size=1)
+    with litelink.new(tmp_path, "s", schema=schema, config=config) as log:
+        log.extend(rows)
+        if tier != "buffer":
+            log.seal(flush=True)
+            assert log.staging_files() == 1
+
+        if tier == "published":
+            log.publish(flush=True)
+            log.evict("buffer")
+            log.evict("staging")
+            assert log.staging_files() == 0
+
+    with litelink.open(tmp_path, "s") as log:
+        if read == "scan":
+            actual = log.scan().read_all().select(["s"])
+        elif read == "projection":
+            actual = log.scan(columns=["s"]).read_all()
+        elif read == "sql":
+            actual = log.sql('SELECT s FROM log ORDER BY "litelink_offset"').read_all()
+        else:
+            actual = log.query_once(
+                'SELECT s FROM log ORDER BY "litelink_offset"',
+                duckdb=DuckDBPolicy(64, 1),
+            )
+
+        assert actual.equals(expected), (tier, shape, parents, actual)
+        assert actual.schema.equals(schema, check_metadata=True)
+
+
+@pytest.mark.parametrize(
+    "shape", ["list", "map", "struct", "list_list", "map_list", "list_map"]
+)
+@pytest.mark.parametrize("published_first", [False, True])
+def test_compaction_preserves_nested_collection_validity(
+    tmp_path: Path, shape: str, published_first: bool
+) -> None:
+    """#238: compare persisted rows, including offsets, through real rewrites."""
+    leaf = pa.struct([pa.field("x", pa.int64(), nullable=False)])
+    type_ = pa.list_(leaf)
+    # The reviewer's exact minimal reproduction, plus empty and null children.
+    values: list[object] = [None, [None, {"x": 7}], []]
+    if shape == "map":
+        type_ = pa.map_(pa.string(), leaf)
+        values = [None, [("a", None), ("b", {"x": 7})], []]
+    elif shape == "struct":
+        type_ = pa.struct([pa.field("inner", type_)])
+        values = [None, {"inner": None}, {"inner": []}, {"inner": values[1]}]
+    elif shape == "list_list":
+        type_ = pa.list_(type_)
+        values = [None, [], [None, [], values[1]], [values[1]]]
+    elif shape == "map_list":
+        type_ = pa.map_(pa.string(), type_)
+        values = [None, [], [("a", None), ("b", []), ("c", values[1])]]
+    elif shape == "list_map":
+        type_ = pa.list_(pa.map_(pa.string(), leaf))
+        values = [None, [], [None, [], [("a", None), ("b", {"x": 7})]]]
+
+    schema = pa.schema([pa.field("s", type_)])
+    rows = [{"s": value} for value in values]
+    config = LogConfig(
+        target_compact_size=1 << 20,
+        compact_min_files=2,
+        staging_retention=timedelta(0),
+        # Force multiple row groups and filtered slices in the next compaction.
+        target_row_group_rows=2,
+    )
+    expected = pa.Table.from_pylist(rows * 2, schema=schema).add_column(
+        0, "litelink_offset", pa.array(range(1, 2 * len(rows) + 1), pa.int64())
+    )
+    # Log roots are arbitrary paths, not Hive partition declarations. Include
+    # both an unrelated key and one colliding with the nested data column.
+    root = tmp_path / "unrelated=foo" / "s=bar"
+    with litelink.new(root, "s", schema=schema, config=config) as log:
+        for _ in range(2):
+            log.extend(rows)
+            log.seal(flush=True)
+
+        assert log.staging_files() == 2
+        # Direct Parquet reads distinguish persisted corruption from a read cast.
+        before = pa.concat_tables(
+            [pq.ParquetFile(f.path).read() for f in log._table.data_files()]
+        )
+        assert before.to_pylist() == expected.to_pylist()
+        if published_first:
+            log.publish(flush=True)
+
+        log.compact(flush=True)
+        assert log.staging_files() == 1
+        after = (
+            pq.ParquetFile(log._table.data_files()[0].path)
+            .read()
+            .sort_by("litelink_offset")
+        )
+        assert after.to_pylist() == expected.to_pylist()
+        assert log.scan().read_all().to_pylist() == expected.to_pylist()
+        # Re-read the multi-row-group output in offset slices on the next merge.
+        log.extend(rows)
+        log.seal(flush=True)
+        if published_first:
+            log.publish(flush=True)
+
+        log.compact(flush=True)
+        assert log.staging_files() == 1
+        expected_rows = (
+            pa.Table.from_pylist(rows * 3, schema=schema)
+            .add_column(
+                0, "litelink_offset", pa.array(range(1, 3 * len(rows) + 1), pa.int64())
+            )
+            .to_pylist()
+        )
+        active = pa.concat_tables(
+            [pq.ParquetFile(f.path).read() for f in log._table.data_files()]
+        )
+        assert active.sort_by("litelink_offset").to_pylist() == expected_rows
+        log.set_config(replace(config, target_compact_size=1))
+        log.publish(flush=True)
+        log.evict("buffer")
+        log.evict("staging")
+        assert log.staging_files() == 0
+        assert log.scan().read_all().to_pylist() == expected_rows
+
+    with litelink.open(root, "s") as log:
+        assert log.scan().read_all().to_pylist() == expected_rows
+
+
+@pytest.mark.parametrize("kind", ["list", "large_list", "map"])
+@pytest.mark.parametrize("depth", [1, 3, 6])
+def test_nested_collection_cast_keeps_nulls_and_sliced_values(
+    kind: str, depth: int
+) -> None:
+    source = pa.struct([pa.field("x", pa.int64())])
+    target = pa.struct([pa.field("x", pa.int64(), nullable=False)])
+    values: list[object] = [None, {"x": 7}, {"x": 19}]
+    outside: object = {"x": None}
+    for _ in range(depth):
+        if kind == "map":
+            source, target = (
+                pa.map_(pa.string(), source),
+                pa.map_(pa.large_string(), target),
+            )
+            outside = [("hidden", outside)]
+            values = [None, [], [(str(i), value) for i, value in enumerate(values)]]
+        else:
+            # Iceberg uses large_list internally; DuckDB emits list. Exercise
+            # both widening and narrowing, including nested required children.
+            build = pa.large_list if kind == "large_list" else pa.list_
+            other = pa.list_ if kind == "large_list" else pa.large_list
+            source, target = build(source), other(target)
+            outside = [outside]
+            values = [None, [], values]
+
+    array = pa.array([outside, *values, outside], type=source).slice(1, len(values))
+    # Drop the null top-level parent too: offsets still hide a required-null
+    # child outside the slice even when this array's own null_count is zero.
+    for sliced in (array, array.slice(1)):
+        batch = pa.record_batch([sliced], names=["s"])
+        schema = pa.schema([pa.field("s", target)])
+        expected = pa.Table.from_pylist(
+            [{"s": value} for value in sliced.to_pylist()], schema=schema
+        )
+        reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
+        actual = _cast_to(reader, schema).read_all()
+        assert actual.equals(expected)
+        assert actual.schema.equals(schema, check_metadata=True)
+
+
+def test_struct_cast_still_refuses_a_visible_null_required_child() -> None:
+    schema = pa.schema(
+        [pa.field("s", pa.struct([pa.field("x", pa.int64(), nullable=False)]))]
+    )
+    array = pa.array([None, {"x": None}], type=pa.struct([pa.field("x", pa.int64())]))
+    batch = pa.record_batch([array], names=["s"])
+    reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
+    with pytest.raises(ValueError, match="null"):
+        _cast_to(reader, schema).read_all()
+
+
+@pytest.mark.parametrize("source", ["null", "subset"])
+def test_struct_cast_preserves_null_and_missing_nullable_fields(source: str) -> None:
+    type_ = pa.struct(
+        [
+            pa.field("x", pa.int64(), nullable=False),
+            pa.field("label", pa.large_string()),
+        ]
+    )
+    schema = pa.schema([pa.field("s", type_)])
+    values = [None] if source == "null" else [{"x": 7}]
+    batch = pa.record_batch([pa.array(values)], names=["s"])
+    expected = batch.cast(schema)
+    reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
+
+    assert _cast_to(reader, schema).read_all().equals(pa.Table.from_batches([expected]))
 
 
 @pytest.mark.parametrize(

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 import duckdb as _duckdb
 import pyarrow as pa
 
+from litelink._arrow import _cast_to
 from litelink._prune import terms
 from litelink._published import Published
 from litelink._s3 import S3Options
@@ -1056,31 +1057,3 @@ class Reader:
         if self._connection is not None:
             self._connection.close()
             self._connection = None
-
-
-def _cast_to(reader: pa.RecordBatchReader, schema: pa.Schema) -> pa.RecordBatchReader:
-    """Cast a reader's batches to the declared column types — the DuckDB edge.
-
-    DuckDB has one string type and one blob type and returns the 32-bit-offset
-    Arrow forms for both, so a column declared `large_binary` would otherwise
-    come back as `binary`: a silent contradiction of what the caller asked for.
-
-    Lazy, so a streaming read stays streaming. Nearly free — widening offsets
-    shares the data buffer, measured at 0.03 ms for 50,000 rows over 21 MB —
-    which is why this is done on every batch rather than only when it differs.
-
-    A projection selects a subset of columns, so the target is narrowed to
-    whatever the query actually returned.
-    """
-    target = pa.schema(
-        [
-            schema.field(name) if name in schema.names else reader.schema.field(name)
-            for name in reader.schema.names
-        ]
-    )
-    if target.equals(reader.schema):
-        return reader
-
-    return pa.RecordBatchReader.from_batches(
-        target, (batch.cast(target) for batch in reader)
-    )

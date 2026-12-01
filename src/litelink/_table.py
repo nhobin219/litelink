@@ -23,6 +23,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from pyarrow.fs import FileSelector, FileSystem, FileType
 from pyiceberg.catalog import METADATA_LOCATION, Catalog
 from pyiceberg.catalog.sql import IcebergTables, SqlCatalog
@@ -39,6 +41,7 @@ from pyiceberg.table import Table as IcebergTable
 from pyiceberg.transforms import IdentityTransform
 from pyiceberg.typedef import EMPTY_DICT
 
+from litelink._arrow import _absent, _cast_to
 from litelink._fs import fsync
 from litelink._predicates import offset_below, offset_in
 from litelink._s3 import S3Options
@@ -48,7 +51,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
     from datetime import datetime
 
-    import pyarrow as pa
     from pyiceberg.io import FileIO, InputStream
     from pyiceberg.manifest import DataFile as IcebergDataFile
     from pyiceberg.schema import Schema
@@ -792,7 +794,6 @@ def published_shape(
 ) -> PublishedShape | None:
     """What the published table at `prefix` records about its log's shape,
     read from the bucket alone — or None when there is no table."""
-    import pyarrow as pa
 
     io = shared_file_io(options.resolved().catalog_properties(), prefix)
     location = _published_location(io, layout, prefix)
@@ -828,7 +829,6 @@ OFFSET_COLUMN = "litelink_offset"
 def narrow(field: pa.Field) -> pa.Field:
     """`field` with pyiceberg's `large_*` Arrow types narrowed to the plain
     ones, recursively, and no metadata."""
-    import pyarrow as pa
 
     def narrow_type(kind: pa.DataType) -> pa.DataType:
         if pa.types.is_large_string(kind):
@@ -2225,8 +2225,58 @@ class LogTable:
 
         self._commit(expire)
 
-    def scan_range(self, start: int, end: int) -> pa.Table:
-        return self._table.scan(row_filter=offset_in(start, end)).to_arrow()
+    def scan_range(self, start: int, end: int, schema: pa.Schema) -> pa.Table:
+        """Read a staging offset slice as `schema`, without Iceberg's Arrow
+        projection.
+
+        PyIceberg 0.12 rebuilds lists/maps of structs without their null mask,
+        persisting null collections as empty ones on compaction (#238). I17's
+        parent validity must survive every nesting level. Plan against the
+        pinned snapshot, then restore native Parquet batches with the same
+        null-aware cast as the read edge. Retention removes whole files (§8),
+        so no row deletes need applying here. Offset filters still prune row
+        groups; the caller bounds the slice by an input row group's extent (§6).
+
+        `schema` is the log's declared table schema, which the caller reads
+        once per compaction: every slice of one merge must come back in one
+        schema, because the output file is written in the first slice's. The
+        declared types are the widths sealing writes, so the row-group byte
+        budget matches the native files; Iceberg's canonical large types would
+        widen strings and move compaction's row-group cuts. Logs are immutable (§9), but a 0.5
+        release's `add_column` could widen one in place, and its older files
+        lack the added (always nullable) columns. Each file is aligned to the
+        declared schema as reads align it: a column a file predates reads null
+        (§9). Columns match by name, since 0.5 only ever added columns, never
+        renamed or dropped them.
+        """
+        scan = self._table.scan(row_filter=offset_in(start, end))
+        tables = []
+        for task in scan.plan_files():
+            native = pq.read_table(
+                task.file.file_path,
+                # These are individual files in an unpartitioned log. A
+                # caller's `key=value` ancestor is not a Hive partition.
+                partitioning=None,
+                filters=[
+                    ("litelink_offset", ">=", start),
+                    ("litelink_offset", "<", end),
+                ],
+            )
+            # Parquet retains nested types and required children; the cast
+            # restores declared types and nullability around null parents.
+            aligned = pa.Table.from_arrays(
+                [
+                    native.column(field.name)
+                    if field.name in native.column_names
+                    else _absent(field.type, native.num_rows)
+                    for field in schema
+                ],
+                names=schema.names,
+            )
+            restored = _cast_to(aligned.to_reader(), schema).read_all()
+            tables.append(pa.Table.from_arrays(restored.columns, schema=schema))
+
+        return pa.concat_tables(tables) if tables else schema.empty_table()
 
     def ensure_metadata_properties(self) -> None:
         """Apply the metadata-retention properties to a table that predates them."""
