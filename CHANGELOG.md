@@ -7,12 +7,17 @@ rather than restates it.
 This project follows [Semantic Versioning](https://semver.org/). Before 1.0 the
 minor version carries breaking changes.
 
-## Unreleased
+## 0.15.1 — 2026-12-01
 
 ### Fixed
 
 - Preserve null versus empty lists and maps of structs during compaction,
-  recursively through nested collections and structs ([#238](https://github.com/nhobin219/litelink/issues/238)).
+  recursively through nested collections and structs ([#237](https://github.com/nhobin219/litelink/pull/237),
+  [#238](https://github.com/nhobin219/litelink/issues/238)).
+  This affects logs containing null collections of structs: earlier versions
+  can persist an empty collection in place of a null at the same offset.
+  Data already compacted by an earlier version keeps that damage; upgrading
+  does not repair the stored values.
   Read native Parquet arrays with the shared null-aware cast to the declared
   schema, preserving its widths and each offset's complete value. A file that
   predates a column a 0.5 release's `add_column` added still compacts, the
