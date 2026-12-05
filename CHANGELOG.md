@@ -22,11 +22,17 @@ minor version carries breaking changes.
   0.15.1. In a same-machine loopback measurement of that file, 0.15.1 peaks at
   513.991 MiB traced Python heap and grows RSS by 1,096.957 MiB; this uploader
   peaks at 9.475 MiB heap and grows RSS by 9.574 MiB (154.324 to 163.898 MiB).
-  Three interleaved loopback uploads have median throughput 59.52 MiB/s before
-  and 48.57 MiB/s after (18.4% lower). These sparse-file measurements do not
+  After the settings and shared-hint changes, three interleaved loopback uploads
+  of the incident-sized sparse file measure 43.37 MiB/s at 0.15.1 and 40.64 MiB/s
+  here (6.3% lower), on the same machine/session with matching SHA-256 readback.
+  Default-setting tests peak at 9.287 / 9.480 / 9.195 MiB Python heap for 64 MiB /
+  512 MiB / incident-sized files; incident RSS grows 9.602 MiB. The tested ceilings
+  are 32 MiB heap and 96 MiB RSS growth at defaults; outstanding work scales with
+  concurrency × part size plus SDK overhead. These sparse-file measurements do not
   establish production memory or throughput. Rustfs
-  checksum compatibility and the rustfs throughput comparison remain unverified
-  locally because the endpoint is unavailable. Nonbreaking patch for the
+  checksum compatibility is checked in CI (including deliberate multipart-path
+  falsification); a same-machine rustfs throughput comparison remains unmeasured
+  locally because the endpoint is unavailable. CI reports current publish timing. Nonbreaking patch for the
   Streamcast publish role; no schema, layout, dependency or consumer pin change.
   Design #240 is approved; release remains a separate operation.
 
