@@ -1166,14 +1166,14 @@ the next file. At defaults the tests require ≤32 MiB Python heap and ≤96 MiB
 growth. Filename-backed parts are read lazily; measured RSS grows with concurrency,
 not part size. Local copies use 1 MiB chunks.
 
-The clean review measured incident-sized RSS growth of 9.6 MiB at 4 × 16 MiB,
+Uploading a 538,954,194-byte file grows RSS by 9.6 MiB at 4 × 16 MiB,
 34.0 MiB at 16 × 16 MiB, 64.6 MiB at 32 × 16 MiB, and 163 MiB at
 128 × 5 MiB; 4 × 256 MiB grew
 7.5 MiB and 1 × 512 MiB grew 3.3 MiB (about 1.3–2 MiB per worker).
 The maximum of 32 keeps measured upload growth near 65 MiB, below the low
 hundreds that can exhaust a memory-limited publisher on top of its baseline.
 This is not a total-process memory guarantee. Thread stacks and malloc arenas
-also reserve address space: the review measured about 618 MiB at defaults and
+also reserve address space: measurements show about 618 MiB at defaults and
 1.48 GiB at 16 workers; an RSS/cgroup limit differs from `RLIMIT_AS`.
 
 Version-hint writes require a writable system temp directory (`TMPDIR`). A failed
