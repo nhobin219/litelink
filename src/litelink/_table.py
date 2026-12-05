@@ -46,6 +46,7 @@ from litelink._fs import fsync
 from litelink._predicates import offset_below, offset_in
 from litelink._s3 import S3Options
 from litelink._statistics import TierStatistics, rollup
+from litelink._upload import Uploader
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -866,12 +867,14 @@ class LogTable:
         layout: Layout,
         table: Table,
         warehouse: str | None = None,
+        uploader: Uploader | None = None,
     ) -> None:
         """Take the loaded table. `create` and `load` are what load it.
 
         Assigning only, so that a caller holding a `Table` from anywhere — a
         fixture, a different catalog — can build one of these around it.
         """
+        self._uploader = uploader
         self._catalog = catalog
         self._layout = layout
         # Guards the handle below and the caches keyed off it — NOT the work
@@ -986,6 +989,7 @@ class LogTable:
         sort_by: Sequence[str] = (),
         *,
         published_catalog: PublishedCatalog,
+        uploader: Uploader | None = None,
         repair: bool = False,
     ) -> LogTable:
         """The published table, created on first use (§5).
@@ -1167,7 +1171,7 @@ class LogTable:
             # `TableAlreadyExistsError` from inside the handler, masking the
             # real error and skipping the rollback the comment promises.
             if published is None:
-                opened = cls(catalog, layout, table, prefix)
+                opened = cls(catalog, layout, table, prefix, uploader)
                 # DECLARED, like the staging table's (§4). The published table
                 # is the same rows later and is clustered the same way, so a
                 # table that does not say so is lying about itself to every
@@ -1189,7 +1193,7 @@ class LogTable:
             # of OUR OWN metadata is an error, not an absence.
             table = catalog.load_table(layout.table_id)
 
-        return cls(catalog, layout, table, prefix)
+        return cls(catalog, layout, table, prefix, uploader)
 
     @staticmethod
     def forget(layout: Layout) -> None:
@@ -1952,22 +1956,18 @@ class LogTable:
     def put(self, source: Path, rel_path: str) -> None:
         """Upload a local file into this table's warehouse (§5 step 1).
 
-        Through pyiceberg's own FileIO rather than a second S3 client, so the
-        credentials and endpoint that reach the published table are the ones
-        the catalog was built with — one place to configure, and no way for an
-        upload to land somewhere the table cannot then read.
+        Returns only after all source bytes arrive. On S3, failure leaves the
+        previous or complete bytes, never a prefix (I4), even when a stalled
+        holder overwrites a registered key. An abort-capable transport replaces
+        FileIO for S3 because Arrow closes on exception and commits a prefix.
+        Both use the same S3Options. Local FileIO can leave a torn file.
 
-        Overwrites. The name carries a per-attempt token, so a repeat is the
-        same publish pass replaying the same file, and finishing it is what
-        makes the pass restartable.
+        Overwrites the same per-attempt name on retry, with identical bytes.
         """
-        destination = self.uri(rel_path)
-        with source.open("rb") as reading:
-            payload = reading.read()
+        if self._uploader is None:
+            raise RuntimeError("put requires a published-table uploader")
 
-        output = self._table.io.new_output(destination)
-        with output.create(overwrite=True) as writing:
-            writing.write(payload)
+        self._uploader.upload(source, self.uri(rel_path))
 
     def relative(self, uri: str) -> str | None:
         """The root-relative path of a file in this table's warehouse — the
@@ -1978,7 +1978,7 @@ class LogTable:
 
     def get(self, uri: str, destination: Path) -> None:
         """Download a file of this table to `destination`, streamed, through
-        the same FileIO `put` uploads with (§5)."""
+        the table's FileIO (§5)."""
         with (
             self._table.io.new_input(uri).open() as reading,
             destination.open("wb") as writing,
@@ -2028,7 +2028,7 @@ class LogTable:
     def remove(self, path: str) -> None:
         """Delete a file from this table's warehouse.
 
-        Through the catalog's FileIO, like `put` and `fetch`, so one set of
+        Through the catalog's FileIO, like `get`, so one set of
         credentials reaches object storage and a delete cannot be aimed
         somewhere the table does not point.
         """

@@ -1194,6 +1194,32 @@ Independent, lazy, restartable, arbitrarily far behind. No read depends on it.
    metadata (§6).
 ```
 
+**The upload contract (L1–L3).** A `put` that raises is not followed by registration
+in that pass (L1), and no path is registered without its `put` returning in the same
+pass (L2). On S3, `put` never makes a prefix of the source visible at the key (L3).
+This protects I4 even when a stalled claim holder overwrites a key the new owner
+already registered. Each per-attempt path names identical bytes on every retry.
+
+S3 data files use boto3's classic s3transfer with filename-backed reads, fixed
+concurrency 4, and 16 MiB multipart threshold and parts. The manager lives only
+for the call, which returns after all parts and Complete succeed. A failed part
+or source read prevents Complete and attempts Abort; a failed Abort preserves
+the original error. A failed upload leaves the previous object, no object, or the
+complete source if Complete's acknowledgement is lost, never a prefix. A crash or
+failed Abort can leave invisible incomplete parts: the operator bounds their
+lifetime with a one-day `AbortIncompleteMultipartUpload` bucket lifecycle rule.
+An unregistered complete object is tolerated; reconciliation forgets its intent
+and the next pass uploads the same bytes to the same key.
+
+The lease and uploader share the client builder and resolved `S3Options` used by
+the table's FileIO. SDK-only environment endpoints are ignored, and a custom
+endpoint uses path-style addressing. Metadata still uses FileIO. Data uploads
+avoid Arrow's output stream because closing it after a Python read error can
+commit a prefix. For `file://`, `put` copies through FileIO in 1 MiB chunks;
+an error or crash can leave a torn in-place file, including over a registered
+local path. Local atomic writes remain outside this contract. A staging table
+has no uploader and refuses `put`.
+
 **A compaction is replicated only as a swap.** Without `flush`, a file is pushed only once
 compaction is done with it. A flushed push sends files earlier, and they stay recompaction
 candidates: compaction merges them, and `publish` replaces their published copies with the merged

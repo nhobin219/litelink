@@ -1,0 +1,265 @@
+"""Pin bounded uploads and the no-prefix contract against a loopback S3 sink."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tracemalloc
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from botocore.exceptions import ClientError
+from s3transfer.utils import OSUtils
+
+import litelink
+from litelink._lease_store import S3Store
+from litelink._s3 import S3Options
+from litelink._table import LogTable
+from litelink._upload import S3Uploader, uploader_for
+from tests.upload_sink import Sink, digest
+
+MIB = 1 << 20
+INCIDENT = 538_954_194
+
+
+@pytest.fixture
+def sink(tmp_path):
+    root = tmp_path / "sink"
+    root.mkdir()
+    with Sink(root) as service:
+        yield service
+
+
+def options(sink):
+    return S3Options(sink.endpoint, "test", "secret", "us-east-1")
+
+
+def source_file(tmp_path, size):
+    path = tmp_path / "source"
+    with path.open("wb") as file:
+        file.truncate(size)
+
+    return path
+
+
+def table(uploader):
+    return LogTable(Mock(), Mock(), Mock(), "s3://bucket", uploader)
+
+
+class BrokenRead:
+    def __init__(self, file):
+        self.file = file
+
+    def __getattr__(self, name):
+        return getattr(self.file, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.file.close()
+
+    def read(self, size=-1):
+        position = self.file.tell()
+        if (
+            self.file.seekable()
+            and self.file.name
+            and Path(self.file.name).stat().st_size < 16 * MIB
+            and position >= MIB
+        ) or 17 * MIB <= position < 32 * MIB:
+            raise OSError("source read failed")
+
+        return self.file.read(min(size, MIB) if size >= 0 else MIB)
+
+
+class BrokenOS(OSUtils):
+    def open(self, filename, mode):
+        return BrokenRead(super().open(filename, mode))
+
+
+def failing_uploader(sink):
+    uploader = uploader_for("s3://bucket", options(sink))
+    assert isinstance(uploader, S3Uploader)
+    uploader._osutil = BrokenOS()
+    return uploader
+
+
+def assert_absent(sink, uploader, *, complete=False):
+    with pytest.raises(ClientError) as error:
+        uploader._client.head_object(Bucket="bucket", Key="key")
+
+    assert error.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+    if not complete:
+        assert not any(action == "complete" for action, _ in sink.requests)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("size", [64 * MIB, 512 * MIB, INCIDENT])
+def test_put_python_heap_independent_of_file_size(tmp_path, sink, size):
+    source = source_file(tmp_path, size)
+    uploader = uploader_for("s3://bucket", options(sink))
+    tracemalloc.start()
+    try:
+        table(uploader).put(source, "key")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    print(f"heap {size}: {peak / MIB:.3f} MiB")
+    assert peak <= 32 * MIB
+    assert digest(source) == digest(sink.object)
+
+
+@pytest.mark.slow
+def test_put_rss_at_incident_size(tmp_path, sink):
+    source = source_file(tmp_path, INCIDENT)
+    # Only the child uploads; the disk-backed sink lives in the parent. Linux
+    # VmHWM measures peak resident bytes, excluding the source's page cache.
+    script = """
+import json
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+from litelink._s3 import S3Options
+from litelink._table import LogTable
+from litelink._upload import uploader_for
+
+def rss(field):
+    return int(next(line.split()[1] for line in Path("/proc/self/status").read_text().splitlines() if line.startswith(field + ":"))) * 1024
+
+uploader = uploader_for("s3://bucket", S3Options(sys.argv[2], "test", "secret", "us-east-1"))
+baseline = rss("VmRSS")
+LogTable(Mock(), Mock(), Mock(), "s3://bucket", uploader).put(Path(sys.argv[1]), "key")
+print(json.dumps({"baseline": baseline, "peak": rss("VmHWM")}))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(source), sink.endpoint],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    measured = json.loads(result.stdout)
+    growth = measured["peak"] - measured["baseline"]
+    print(f"RSS {measured}, growth {growth / MIB:.3f} MiB")
+    assert growth <= 96 * MIB
+    assert digest(source) == digest(sink.object)
+
+
+def test_source_error_mid_multipart_commits_nothing(tmp_path, sink):
+    uploader = failing_uploader(sink)
+    with pytest.raises(OSError, match="source read failed"):
+        table(uploader).put(source_file(tmp_path, 40 * MIB), "key")
+
+    assert ("abort", "/bucket/key") in sink.requests
+    assert_absent(sink, uploader)
+
+
+def test_source_error_below_threshold_commits_nothing(tmp_path, sink):
+    uploader = failing_uploader(sink)
+    with pytest.raises(OSError, match="source read failed"):
+        table(uploader).put(source_file(tmp_path, 4 * MIB), "key")
+
+    assert_absent(sink, uploader)
+
+
+@pytest.mark.parametrize("refused", ["part3", "complete"])
+def test_refused_part_aborts(tmp_path, sink, refused):
+    sink.refuse = refused
+    uploader = uploader_for("s3://bucket", options(sink))
+    with pytest.raises(ClientError, match="AccessDenied"):
+        table(uploader).put(source_file(tmp_path, 40 * MIB), "key")
+
+    assert ("abort", "/bucket/key") in sink.requests
+    assert_absent(sink, uploader, complete=refused == "complete")
+
+
+def test_refused_abort_raises_the_upload_error(tmp_path, sink):
+    sink.refuse_abort = True
+    uploader = failing_uploader(sink)
+    with pytest.raises(OSError, match="source read failed"):
+        table(uploader).put(source_file(tmp_path, 40 * MIB), "key")
+
+    assert ("abort", "/bucket/key") in sink.requests
+    assert_absent(sink, uploader)
+
+
+def test_failed_put_keeps_registered_bytes(tmp_path, sink):
+    source = source_file(tmp_path, 40 * MIB)
+    owner = uploader_for("s3://bucket", options(sink))
+    table(owner).put(source, "key")
+    before = digest(sink.object)
+    sink.requests.clear()
+    with pytest.raises(OSError, match="source read failed"):
+        table(failing_uploader(sink)).put(source, "key")
+
+    assert digest(sink.object) == before == digest(source)
+    assert ("abort", "/bucket/key") in sink.requests
+    assert not any(action == "complete" for action, _ in sink.requests)
+
+
+def test_retry_overwrites_with_full_bytes(tmp_path, sink):
+    source = source_file(tmp_path, 40 * MIB)
+    with pytest.raises(OSError):
+        table(failing_uploader(sink)).put(source, "key")
+
+    table(uploader_for("s3://bucket", options(sink))).put(source, "key")
+    assert digest(sink.object) == digest(source)
+    assert sink.object.stat().st_size == source.stat().st_size
+
+
+def test_uploader_targets_the_file_io_endpoint(tmp_path, sink, monkeypatch):
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://unexpected.invalid")
+    monkeypatch.setattr(S3Store, "verify", lambda self: None)
+    s3 = options(sink)
+    uploader = uploader_for("s3://bucket", s3)
+    assert isinstance(uploader, S3Uploader)
+    lease = litelink.lease("s3://bucket", "events", owner="a", s3_options=s3)
+    assert isinstance(lease._store, S3Store)
+    assert (
+        uploader._client.meta.endpoint_url
+        == lease._store.client.meta.endpoint_url
+        == s3.endpoint
+    )
+    assert lease._store.client.meta.config.s3["addressing_style"] == "path"
+    assert uploader._config.preferred_transfer_client == "classic"
+    assert uploader._config.max_concurrency == 4
+    assert (
+        uploader._config.multipart_chunksize
+        == uploader._config.multipart_threshold
+        == 16 * MIB
+    )
+    assert s3.catalog_properties()["s3.endpoint"] == sink.endpoint
+    table(uploader).put(source_file(tmp_path, MIB), "key")
+    assert sink.requests == [("put", "/bucket/key")]
+
+
+def test_local_put_streams_in_chunks(tmp_path, monkeypatch):
+    source = source_file(tmp_path, 64 * MIB)
+    destination = tmp_path / "destination"
+    uploader = uploader_for(tmp_path.as_uri(), S3Options())
+    local = LogTable(Mock(), Mock(), Mock(), tmp_path.as_uri(), uploader)
+    tracemalloc.start()
+    try:
+        local.put(source, "destination")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak <= 4 * MIB
+    assert digest(source) == digest(destination)
+    with pytest.raises(RuntimeError, match="uploader"):
+        table(None).put(source, "key")
+
+    original_open = Path.open
+
+    def broken_open(path, *args, **kwargs):
+        file = original_open(path, *args, **kwargs)
+        return BrokenRead(file) if path == source else file
+
+    monkeypatch.setattr(Path, "open", broken_open)
+    with pytest.raises(OSError, match="source read failed"):
+        local.put(source, "destination")
+
+    assert 0 < destination.stat().st_size < source.stat().st_size

@@ -17,6 +17,9 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, replace
 
+import boto3
+from botocore.config import Config
+
 # Read when an argument is not supplied. `AWS_ENDPOINT_URL` is the variable the
 # AWS SDKs and CLI already honour for an S3-compatible endpoint, so pointing at
 # rustfs or MinIO needs no litelink-specific name.
@@ -79,3 +82,23 @@ class S3Options:
         }
 
         return {key: value for key, value in named.items() if value is not None}
+
+
+def s3_client(options: S3Options, *, retries: dict[str, int] | None = None):
+    """Match the table's endpoint and addressing; the lease disables retries.
+
+    SDK-only endpoint overrides must not redirect ownership or data away from
+    the FileIO configured from the same resolved options.
+    """
+    return boto3.client(
+        "s3",
+        endpoint_url=options.endpoint,
+        aws_access_key_id=options.access_key,
+        aws_secret_access_key=options.secret_key,
+        region_name=options.region,
+        config=Config(
+            retries=retries,
+            ignore_configured_endpoint_urls=True,
+            s3={"addressing_style": "path"} if options.endpoint else {},
+        ),
+    )

@@ -48,6 +48,7 @@ from litelink._table import (
     _recorded_location,
     forget_published_entry,
 )
+from litelink._upload import S3Uploader
 from tests.conftest import filesystem, keep_newest_rows, sqlite_backend
 
 pytestmark = pytest.mark.s3
@@ -3538,3 +3539,40 @@ def test_published_expiry_waits_for_a_quarter_retention_then_takes_all_due(
         assert snapshots() == 2, "one due, a minute past: batched, it waits"
         log._maintenance.expire_published(batch=False)
         assert snapshots() == 1, "unbatched, as `retire` runs it, it goes now"
+
+
+def test_publish_large_file_on_rustfs(tmp_path, bucket, s3):
+    """Default SDK CRC32 multipart must publish bytes an Iceberg reader accepts."""
+    calls = []
+
+    def record(model, params, **kwargs):
+        calls.append(model.name)
+        if model.name == "CreateMultipartUpload":
+            assert params["headers"]["x-amz-checksum-algorithm"] == "CRC32"
+        elif model.name == "UploadPart":
+            assert params["headers"]["x-amz-sdk-checksum-algorithm"] == "CRC32"
+
+    payload = os.urandom(20 << 20)
+    schema = pa.schema([pa.field("payload", pa.binary())])
+    with litelink.new(
+        tmp_path,
+        "large-upload",
+        schema=schema,
+        published=f"s3://{bucket}/large",
+        s3_options=s3,
+        config=LogConfig(target_seal_size=64 << 20),
+    ) as log:
+        log.append({"payload": payload})
+        log.seal(flush=True)
+        assert log._table.data_files()[0].size > 16 << 20
+        remote = log._published.require()
+        assert isinstance(remote._uploader, S3Uploader)
+        client = remote._uploader._client
+        client.meta.events.register("before-call.s3", record)
+        log.publish(flush=True)
+        assert calls.count("CreateMultipartUpload") == 1
+        assert calls.count("UploadPart") == 2
+        assert calls.count("CompleteMultipartUpload") == 1
+        assert "AbortMultipartUpload" not in calls
+        remote.reload()
+        assert remote._table.scan().to_arrow()["payload"].to_pylist() == [payload]

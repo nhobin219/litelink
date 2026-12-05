@@ -12,7 +12,7 @@ from pathlib import Path
 
 from litelink._layout import LOCAL_SCHEME, Layout, validate_published
 from litelink._lease_store import Conflict, FileStore, S3Store, Store
-from litelink._s3 import S3Options
+from litelink._s3 import S3Options, s3_client
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,25 +163,9 @@ def lease(
     if location.startswith(LOCAL_SCHEME):
         store = FileStore(Path(location.removeprefix(LOCAL_SCHEME)))
     else:
-        import boto3
-        from botocore.config import Config
-
         options = (s3_options or S3Options()).resolved()
-        client = boto3.client(
-            "s3",
-            endpoint_url=options.endpoint,
-            aws_access_key_id=options.access_key,
-            aws_secret_access_key=options.secret_key,
-            region_name=options.region,
-            # A timeout may hide a committed PUT. Do not retry writes and then
-            # mistake the precondition failure for proof that nothing committed.
-            config=Config(
-                retries={"total_max_attempts": 1},
-                # The table I/O resolves its endpoint through S3Options.
-                # SDK-only overrides must not send ownership to another store.
-                ignore_configured_endpoint_urls=True,
-            ),
-        )
+        # A timeout may hide a committed PUT. Retrying cannot grant authority.
+        client = s3_client(options, retries={"total_max_attempts": 1})
         bucket, _, key = location.removeprefix("s3://").partition("/")
         backend = S3Store(client, bucket, key)
         backend.verify()
