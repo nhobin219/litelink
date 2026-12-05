@@ -314,6 +314,27 @@ class LogConfig:
     # a new codec applies to what is written from then on.
     compression: str = "zstd"
 
+    # §5. Filename-backed S3 uploads bound outstanding work by these two knobs.
+    # Parts must fit S3's limits; a file needing more than 10,000 is refused.
+    upload_concurrency: int = 4
+    upload_part_size: int = 16 * 1024 * 1024
+
+    def validate_upload(self) -> None:
+        """Refuse unsupported upload policy before any file is sent."""
+        if (
+            type(self.upload_concurrency) is not int
+            or not 1 <= self.upload_concurrency <= 32
+        ):
+            msg = f"upload_concurrency must be an integer between 1 and 32: {self.upload_concurrency}"
+            raise ValueError(msg)
+
+        if (
+            type(self.upload_part_size) is not int
+            or not 5 * 1024 * 1024 <= self.upload_part_size <= 5 * 1024 * 1024 * 1024
+        ):
+            msg = f"upload_part_size must be an integer between 5 MiB and 5 GiB: {self.upload_part_size}"
+            raise ValueError(msg)
+
     def to_json(self) -> str:
         """Serialised for the `meta` table, so `open` recovers the policy.
 
@@ -350,6 +371,8 @@ class LogConfig:
                 ),
                 "compact_min_files": self.compact_min_files,
                 "compression": self.compression,
+                "upload_concurrency": self.upload_concurrency,
+                "upload_part_size": self.upload_part_size,
             }
         )
 
@@ -427,4 +450,8 @@ class LogConfig:
             ),
             compact_min_files=raw.get("compact_min_files", defaults.compact_min_files),
             compression=raw.get("compression", defaults.compression),
+            upload_concurrency=raw.get(
+                "upload_concurrency", defaults.upload_concurrency
+            ),
+            upload_part_size=raw.get("upload_part_size", defaults.upload_part_size),
         )

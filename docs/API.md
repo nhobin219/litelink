@@ -1153,8 +1153,31 @@ compact_min_files     int             = 4        minimum adjacent files to merge
 wal_replication       bool            = False    needs an s3:// published table
 wal_retention         timedelta|None  = None     how far back a restore may go
 vacuum_free_ratio     float | None    = None     reclaim buffer dead space at this free share
+upload_concurrency    int             = 4        concurrent S3 upload requests
+upload_part_size      int             = 16 MiB   S3 multipart threshold and part bytes
 compression           str             = "zstd"   Parquet codec: none | snappy | gzip | zstd
 ```
+
+S3 upload concurrency must be an integer from 1 through 32; part size must be an integer
+from 5 MiB through 5 GiB. A source larger than 10,000 configured parts is refused
+before sending requests, rather than letting the SDK silently enlarge parts.
+The uploader reads the persisted policy once per upload, so `set_config` applies to
+the next file. At defaults the tests require ≤32 MiB Python heap and ≤96 MiB RSS
+growth. Filename-backed parts are read lazily; measured RSS grows with concurrency,
+not part size. Local copies use 1 MiB chunks.
+
+The clean review measured incident-sized RSS growth of 9.6 MiB at 4 × 16 MiB,
+34.0 MiB at 16 × 16 MiB, 64.6 MiB at 32 × 16 MiB, and 163 MiB at
+128 × 5 MiB; 4 × 256 MiB grew
+7.5 MiB and 1 × 512 MiB grew 3.3 MiB (about 1.3–2 MiB per worker).
+The maximum of 32 keeps measured upload growth near 65 MiB, below the low
+hundreds that can exhaust a memory-limited publisher on top of its baseline.
+This is not a total-process memory guarantee. Thread stacks and malloc arenas
+also reserve address space: the review measured about 618 MiB at defaults and
+1.48 GiB at 16 workers; an RSS/cgroup limit differs from `RLIMIT_AS`.
+
+Version-hint writes require a writable system temp directory (`TMPDIR`). A failed
+hint write logs a warning with its cause; the successful table commit still returns.
 
 Frozen dataclass, with `to_json`/`from_json` and one derived property, `compact_size`.
 `sort_by` is deliberately not in here — everything above governs future work only, so

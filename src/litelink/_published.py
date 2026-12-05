@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 from litelink._layout import is_remote
 from litelink._s3 import S3Options
 from litelink._table import HintedTable, LogTable, PublishedAbsent, PublishedCatalog
+from litelink._upload import uploader_for
 
 if TYPE_CHECKING:
     from litelink._buffer import Buffer
@@ -159,6 +160,7 @@ class Published:
                             self._buffer.shape().table,
                             self._buffer.sort_by(),
                             published_catalog=self._catalog,
+                            uploader=uploader_for(uri, self._s3, self._buffer.config),
                             repair=repair,
                         )
                 except PublishedAbsent:
