@@ -321,8 +321,11 @@ class LogConfig:
 
     def validate_upload(self) -> None:
         """Refuse unsupported upload policy before any file is sent."""
-        if type(self.upload_concurrency) is not int or self.upload_concurrency < 1:
-            msg = f"upload_concurrency must be an integer at least 1: {self.upload_concurrency}"
+        if (
+            type(self.upload_concurrency) is not int
+            or not 1 <= self.upload_concurrency <= 32
+        ):
+            msg = f"upload_concurrency must be an integer between 1 and 32: {self.upload_concurrency}"
             raise ValueError(msg)
 
         if (

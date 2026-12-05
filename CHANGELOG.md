@@ -27,14 +27,28 @@ minor version carries breaking changes.
   here (6.3% lower), on the same machine/session with matching SHA-256 readback.
   Default-setting tests peak at 9.287 / 9.480 / 9.195 MiB Python heap for 64 MiB /
   512 MiB / incident-sized files; incident RSS grows 9.602 MiB. The tested ceilings
-  are 32 MiB heap and 96 MiB RSS growth at defaults; outstanding work scales with
-  concurrency × part size plus SDK overhead. These sparse-file measurements do not
+  are 32 MiB heap and 96 MiB RSS growth at defaults; filename-backed parts are
+  read lazily, so measured RSS grows with concurrency rather than part size.
+  These sparse-file measurements do not
   establish production memory or throughput. Rustfs
   checksum compatibility is checked in CI (including deliberate multipart-path
   falsification); a same-machine rustfs throughput comparison remains unmeasured
   locally because the endpoint is unavailable. CI reports current publish timing. Nonbreaking patch for the
   Streamcast publish role; no schema, layout, dependency or consumer pin change.
   Design #240 is approved; release remains a separate operation.
+
+- Bound upload concurrency to 1–32. The clean review measured incident-sized RSS
+  growth of 9.6 MiB at 4 × 16 MiB, 34.0 MiB at 16 × 16 MiB,
+  64.6 MiB at 32 × 16 MiB, and 163 MiB at 128 × 5 MiB; 4 × 256 MiB grew
+  7.5 MiB and 1 × 512 MiB grew 3.3 MiB (about 1.3–2 MiB per worker).
+  The maximum of 32 keeps measured upload growth near 65 MiB, below the low
+  hundreds that can exhaust a memory-limited publisher on top of its baseline.
+  This is not a total-process memory guarantee. Thread stacks and malloc arenas
+  also reserve address space: the review measured about 618 MiB at defaults and
+  1.48 GiB at 16 workers; an RSS/cgroup limit differs from `RLIMIT_AS`.
+
+  Version-hint writes require a writable system temp directory (`TMPDIR`); failures
+  log a warning with their cause while retaining best-effort commit semantics.
 
 ## 0.15.1 — 2026-12-01
 

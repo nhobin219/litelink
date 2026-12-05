@@ -11,13 +11,13 @@ from unittest.mock import Mock
 
 import pyarrow as pa
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ConnectionClosedError
 from s3transfer.utils import OSUtils
 
 import litelink
 from litelink import LogConfig
 from litelink._lease_store import S3Store
-from litelink._s3 import S3Options
+from litelink._s3 import S3Options, s3_client
 from litelink._table import LogTable
 from litelink._upload import S3Uploader, uploader_for
 from tests.upload_sink import Sink, digest
@@ -203,18 +203,33 @@ def test_failed_put_keeps_registered_bytes(tmp_path, sink):
 
 def test_retry_overwrites_with_full_bytes(tmp_path, sink):
     source = source_file(tmp_path, 40 * MIB)
+    owner = uploader_for("s3://bucket", options(sink))
+    table(owner).put(source, "key")
+    before = digest(source)
+    assert digest(sink.object) == before
+    sink.requests.clear()
     with pytest.raises(OSError):
         table(failing_uploader(sink)).put(source, "key")
 
-    table(uploader_for("s3://bucket", options(sink))).put(source, "key")
-    assert digest(sink.object) == digest(source)
+    assert digest(sink.object) == before
+    assert not any(action == "complete" for action, _ in sink.requests)
+    sink.requests.clear()
+    settings = LogConfig(upload_part_size=5 * MIB)
+    table(uploader_for("s3://bucket", options(sink), lambda: settings)).put(
+        source, "key"
+    )
+    assert digest(sink.object) == before
     assert sink.object.stat().st_size == source.stat().st_size
+    assert sum(action.startswith("part") for action, _ in sink.requests) == 8
+    assert ("complete", "/bucket/key") in sink.requests
 
 
-def test_uploader_targets_the_file_io_endpoint(tmp_path, sink, monkeypatch):
+@pytest.mark.parametrize("explicit", [True, False])
+def test_uploader_targets_the_file_io_endpoint(tmp_path, sink, monkeypatch, explicit):
     monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://unexpected.invalid")
     monkeypatch.setattr(S3Store, "verify", lambda self: None)
-    s3 = options(sink)
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    s3 = options(sink) if explicit else S3Options(None, "test", "secret", "us-east-1")
     uploader = uploader_for("s3://bucket", s3)
     assert isinstance(uploader, S3Uploader)
     lease = litelink.lease("s3://bucket", "events", owner="a", s3_options=s3)
@@ -222,9 +237,11 @@ def test_uploader_targets_the_file_io_endpoint(tmp_path, sink, monkeypatch):
     assert (
         uploader._client.meta.endpoint_url
         == lease._store.client.meta.endpoint_url
-        == s3.endpoint
+        == (sink.endpoint if explicit else "https://s3.amazonaws.com")
     )
-    assert lease._store.client.meta.config.s3["addressing_style"] == "path"
+    if explicit:
+        assert lease._store.client.meta.config.s3["addressing_style"] == "path"
+
     assert uploader._config.preferred_transfer_client == "classic"
     assert uploader._config.max_concurrency == 4
     assert (
@@ -232,6 +249,9 @@ def test_uploader_targets_the_file_io_endpoint(tmp_path, sink, monkeypatch):
         == uploader._config.multipart_threshold
         == 16 * MIB
     )
+    if not explicit:
+        return
+
     assert s3.catalog_properties()["s3.endpoint"] == sink.endpoint
     table(uploader).put(source_file(tmp_path, MIB), "key")
     assert sink.requests == [("put", "/bucket/key")]
@@ -353,3 +373,60 @@ def test_hint_uses_uploader(tmp_path):
             payloads[0][0].decode() + ".metadata.json"
         )
         assert payloads[0][1].endswith("/metadata/version-hint.text")
+
+
+def test_upload_concurrency_bound():
+    LogConfig(upload_concurrency=32).validate_upload()
+    with pytest.raises(
+        ValueError, match="upload_concurrency must be an integer between 1 and 32: 33"
+    ):
+        LogConfig(upload_concurrency=33).validate_upload()
+
+
+def test_hint_temp_failure_is_reported(tmp_path, monkeypatch, caplog):
+    with litelink.new(
+        tmp_path, "hint", schema=pa.schema([("value", pa.int64())])
+    ) as log:
+        remote = log._published.require()
+        before = remote.metadata_location
+        monkeypatch.setattr(
+            "litelink._upload.tempfile.NamedTemporaryFile",
+            Mock(side_effect=PermissionError("scratch denied")),
+        )
+        remote.publish_pointer()
+        assert remote.metadata_location == before
+        assert "Could not publish version hint" in caplog.text
+        assert "version-hint.text" in caplog.text
+        assert "scratch denied" in caplog.text
+
+
+@pytest.mark.filterwarnings("ignore:Unverified HTTPS request")
+@pytest.mark.parametrize("existing", [False, True])
+def test_https_cut_off_body_never_visible(tmp_path, existing):
+    """Unlike HTTP pre-signing, HTTPS streams aws-chunked bytes before failure."""
+    root = tmp_path / "tls-sink"
+    root.mkdir()
+    with Sink(root, tls=True) as sink:
+        source = source_file(tmp_path, 12 * MIB)
+        owner = uploader_for("s3://bucket", options(sink))
+        assert isinstance(owner, S3Uploader)
+        owner._client._endpoint.http_session._verify = False
+        if existing:
+            table(owner).put(source, "key")
+            assert digest(sink.object) == digest(source)
+
+        uploader = S3Uploader(
+            s3_client(options(sink), retries={"max_attempts": 0}), LogConfig, BrokenOS()
+        )
+        uploader._client._endpoint.http_session._verify = False
+        sink.received = 0
+        with pytest.raises(ConnectionClosedError) as error:
+            table(uploader).put(source, "key")
+
+        assert "source read failed" in str(error.value.__context__)
+        assert sink.rejected.wait(5), "sink must reject the interrupted request"
+        assert sink.received > 0, "source failure must occur after bytes reach the wire"
+        if existing:
+            assert digest(sink.object) == digest(source)
+        else:
+            assert_absent(sink, uploader)

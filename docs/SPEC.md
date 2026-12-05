@@ -1202,13 +1202,14 @@ already registered. Each per-attempt path names identical bytes on every retry.
 
 S3 data files use boto3's classic s3transfer with filename-backed reads, configurable
 `LogConfig.upload_concurrency` (default 4) and `upload_part_size` (default 16 MiB)
-for both multipart threshold and parts. Concurrency is an integer at least 1;
+for both multipart threshold and parts. Concurrency is an integer from 1 through 32;
 parts are integer bytes from 5 MiB through 5 GiB. A known source size exceeding
 10,000 configured parts is refused before any request, so the SDK cannot silently
 enlarge parts. Policy is injected as a callable reading persisted config, once
-per upload; a cached table sees `set_config` on its next file. Outstanding work
-scales with concurrency × part size plus SDK overhead. At defaults, tests cap
-Python heap at 32 MiB and RSS growth at 96 MiB regardless of file size. The manager
+per upload; a cached table sees `set_config` on its next file. Filename-backed
+parts are read lazily: measured RSS growth follows concurrency, not part size.
+At defaults, tests cap Python heap at 32 MiB and RSS growth at 96 MiB regardless
+of file size. The manager
 lives only for the call, which returns after all parts and Complete succeed. A failed part
 or source read prevents Complete and attempts Abort; a failed Abort preserves
 the original error. A failed upload leaves the previous object, no object, or the
@@ -1228,14 +1229,28 @@ an error or crash can leave a torn in-place file, including over a registered
 local path. Local atomic writes remain outside this contract. A staging table
 has no uploader and refuses `put`.
 
+The clean review measured incident-sized RSS growth of 9.6 MiB at 4 × 16 MiB,
+34.0 MiB at 16 × 16 MiB, 64.6 MiB at 32 × 16 MiB, and 163 MiB at
+128 × 5 MiB; 4 × 256 MiB grew
+7.5 MiB and 1 × 512 MiB grew 3.3 MiB (about 1.3–2 MiB per worker).
+The maximum of 32 keeps measured upload growth near 65 MiB, below the low
+hundreds that can exhaust a memory-limited publisher on top of its baseline.
+This is not a total-process memory guarantee. Thread stacks and malloc arenas
+also reserve address space: the review measured about 618 MiB at defaults and
+1.48 GiB at 16 workers; an RSS/cgroup limit differs from `RLIMIT_AS`.
+
 **Upload sites and exceptions.** Normal publish (`_push`) and merged-file swaps
 (`_swap_merged`) both call `LogTable.put`, hence the same uploader. The generated
 `version-hint.text`, including retired-log truncation, uses `upload_bytes` with
 that uploader: a call-scoped scratch file outside the table store is removed on
-return or error and bounded by the hint's byte length. The lease shares `_s3`'s
-client builder; its small conditional PUT (including capability probes) remains
-in `S3Store.write`, because multipart cannot preserve If-Match/If-None-Match
-ownership semantics. Local lease writes retain their fsync/flock protocol.
+return or error and bounded by the hint's byte length. It requires a writable
+system temp directory (`TMPDIR`); failures log a warning with the cause while
+publication stays best effort because the table commit has already succeeded.
+The lease shares `_s3`'s client builder; its small conditional PUT (including capability probes) remains
+in `S3Store.write`, because s3transfer accepts neither If-Match nor
+If-None-Match upload arguments, returns no ETag for the lease, and the lease must
+not retry. S3 CompleteMultipartUpload itself accepts both conditional headers.
+Local lease writes retain their fsync/flock protocol.
 PyIceberg writes metadata JSON, manifests and manifest lists inside its commit;
 these stay under its FileIO to preserve commit semantics. PyArrow generates
 staging Parquet at seal, ingest and compaction through `_fs`, rather than

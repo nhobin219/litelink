@@ -99,7 +99,8 @@ def upload_bytes(uploader: Uploader, payload: bytes, destination: str) -> None:
     """Send a small generated file through the same upload/failure path.
 
     The scratch file lives only for this call; its size is the payload size.
-    It is outside the table store and is removed on success or failure.
+    It requires a writable system temp directory, lives outside the table store,
+    and is removed on success or failure. Hint publication logs failures.
     """
     with tempfile.NamedTemporaryFile() as source:
         source.write(payload)

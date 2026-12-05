@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import random
 import shutil
 import sqlite3
@@ -1999,7 +2000,8 @@ class LogTable:
         published table that took the commit into a failed publish and send the
         caller into a retry of work that is done. A hint that fails to write is
         a hint that still names the previous metadata — behind, never wrong, and
-        corrected by the next commit.
+        corrected by the next commit. Failures log a warning with the cause,
+        including an unwritable system temp directory needed for the hint.
 
         Written AFTER the commit, never as part of it. A hint published from
         inside an attempt would name metadata that a CAS retry then superseded,
@@ -2022,9 +2024,11 @@ class LogTable:
 
             upload_bytes(self._uploader, version.encode(), path)
         except Exception:
-            # Deliberately swallowed, and deliberately not logged from a
-            # library. The next commit rewrites it; a publish pass that raised
-            # here would be reporting a failure that did not happen.
+            # The commit succeeded; report a stale hint without inviting a
+            # retry of the committed work (I4). Include local scratch failures.
+            logging.getLogger(__name__).warning(
+                "Could not publish version hint %s", path, exc_info=True
+            )
             return
 
     def remove(self, path: str) -> None:
