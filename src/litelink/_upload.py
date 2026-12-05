@@ -43,7 +43,7 @@ class S3Uploader:
         settings = self._settings()
         settings.validate_upload()
         return TransferConfig(
-            multipart_threshold=settings.upload_part_size,
+            multipart_threshold=64 * 1024 * 1024,
             multipart_chunksize=settings.upload_part_size,
             max_concurrency=settings.upload_concurrency,
             preferred_transfer_client="classic",

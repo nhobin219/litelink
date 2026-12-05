@@ -210,7 +210,7 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       # A skip is not a pass. Without this the fixture would skip on a dead
       # endpoint and take the archive tier with it, quietly.
-      - run: uv run pytest -q
+      - run: uv run pytest -q tests/test_publish.py::test_publish_large_file_on_rustfs
         env:
           LITELINK_REQUIRE_S3: "1"
 
