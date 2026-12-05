@@ -1153,8 +1153,18 @@ compact_min_files     int             = 4        minimum adjacent files to merge
 wal_replication       bool            = False    needs an s3:// published table
 wal_retention         timedelta|None  = None     how far back a restore may go
 vacuum_free_ratio     float | None    = None     reclaim buffer dead space at this free share
+upload_concurrency    int             = 4        concurrent S3 upload requests
+upload_part_size      int             = 16 MiB   S3 multipart threshold and part bytes
 compression           str             = "zstd"   Parquet codec: none | snappy | gzip | zstd
 ```
+
+S3 upload concurrency must be an integer at least 1; part size must be an integer
+from 5 MiB through 5 GiB. A source larger than 10,000 configured parts is refused
+before sending requests, rather than letting the SDK silently enlarge parts.
+The uploader reads the persisted policy once per upload, so `set_config` applies to
+the next file. At defaults the tests require ≤32 MiB Python heap and ≤96 MiB RSS
+growth; budget outstanding work proportional to `upload_concurrency * upload_part_size`
+plus SDK overhead when increasing settings. Local copies use 1 MiB chunks.
 
 Frozen dataclass, with `to_json`/`from_json` and one derived property, `compact_size`.
 `sort_by` is deliberately not in here — everything above governs future work only, so

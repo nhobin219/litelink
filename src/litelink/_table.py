@@ -46,7 +46,7 @@ from litelink._fs import fsync
 from litelink._predicates import offset_below, offset_in
 from litelink._s3 import S3Options
 from litelink._statistics import TierStatistics, rollup
-from litelink._upload import Uploader
+from litelink._upload import Uploader, upload_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -2017,8 +2017,10 @@ class LogTable:
 
         path, version = _hint_for(str(self._table.metadata_location))
         try:
-            with self._table.io.new_output(path).create(overwrite=True) as writing:
-                writing.write(version.encode())
+            if self._uploader is None:
+                raise RuntimeError("publish_pointer requires an uploader")
+
+            upload_bytes(self._uploader, version.encode(), path)
         except Exception:
             # Deliberately swallowed, and deliberately not logged from a
             # library. The next commit rewrites it; a publish pass that raised

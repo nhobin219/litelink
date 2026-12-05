@@ -12,10 +12,12 @@ minor version carries breaking changes.
 ### Changed
 
 - Stream S3 data-file uploads through filename-backed classic s3transfer, with
-  four concurrent requests and 16 MiB parts; copy local published files through
+  configurable concurrency (default 4) and parts (default 16 MiB); copy local published files through
   FileIO in 1 MiB chunks ([#240](https://github.com/nhobin219/litelink/issues/240)).
   A failed S3 source read or part aborts rather than publishing a prefix over a
-  registered key. The lease and uploader share endpoint and credential wiring.
+  registered key. The lease and uploader share endpoint and credential wiring. Published version
+  hints also use the uploader, including retired-log truncation. Upload settings
+  are persisted in LogConfig and refuse unsupported S3 parts or file capacity.
   The Streamcast incident's 538,954,194-byte upload peaks at 992 MiB RSS with
   0.15.1. In a same-machine loopback measurement of that file, 0.15.1 peaks at
   513.991 MiB traced Python heap and grows RSS by 1,096.957 MiB; this uploader
@@ -26,7 +28,7 @@ minor version carries breaking changes.
   checksum compatibility and the rustfs throughput comparison remain unverified
   locally because the endpoint is unavailable. Nonbreaking patch for the
   Streamcast publish role; no schema, layout, dependency or consumer pin change.
-  Design approval is pending; this entry does not authorize release.
+  Design #240 is approved; release remains a separate operation.
 
 ## 0.15.1 — 2026-12-01
 

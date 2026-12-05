@@ -16,6 +16,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import time
 import uuid
 from collections.abc import Iterable
 from dataclasses import replace
@@ -3541,7 +3542,7 @@ def test_published_expiry_waits_for_a_quarter_retention_then_takes_all_due(
         assert snapshots() == 1, "unbatched, as `retire` runs it, it goes now"
 
 
-def test_publish_large_file_on_rustfs(tmp_path, bucket, s3):
+def test_publish_large_file_on_rustfs(tmp_path, bucket, s3, capsys):
     """Default SDK CRC32 multipart must publish bytes an Iceberg reader accepts."""
     calls = []
 
@@ -3569,7 +3570,14 @@ def test_publish_large_file_on_rustfs(tmp_path, bucket, s3):
         assert isinstance(remote._uploader, S3Uploader)
         client = remote._uploader._client
         client.meta.events.register("before-call.s3", record)
+        started = time.perf_counter()
         log.publish(flush=True)
+        elapsed = time.perf_counter() - started
+        with capsys.disabled():
+            print(
+                f"rustfs publish: {len(payload) / (1 << 20) / elapsed:.2f} MiB/s ({elapsed:.3f} s)"
+            )
+
         assert calls.count("CreateMultipartUpload") == 1
         assert calls.count("UploadPart") == 2
         assert calls.count("CompleteMultipartUpload") == 1

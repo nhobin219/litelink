@@ -9,11 +9,13 @@ import tracemalloc
 from pathlib import Path
 from unittest.mock import Mock
 
+import pyarrow as pa
 import pytest
 from botocore.exceptions import ClientError
 from s3transfer.utils import OSUtils
 
 import litelink
+from litelink import LogConfig
 from litelink._lease_store import S3Store
 from litelink._s3 import S3Options
 from litelink._table import LogTable
@@ -263,3 +265,91 @@ def test_local_put_streams_in_chunks(tmp_path, monkeypatch):
         local.put(source, "destination")
 
     assert 0 < destination.stat().st_size < source.stat().st_size
+
+
+def test_upload_policy_defaults_and_override(tmp_path, sink):
+    defaults = LogConfig.from_json("{}")
+    assert defaults.upload_concurrency == 4
+    assert defaults.upload_part_size == 16 * MIB
+    settings = LogConfig(upload_concurrency=2, upload_part_size=5 * MIB)
+    assert LogConfig.from_json(settings.to_json()) == settings
+    uploader = uploader_for("s3://bucket", options(sink), lambda: settings)
+    assert isinstance(uploader, S3Uploader)
+    assert uploader._config.max_concurrency == 2
+    table(uploader).put(source_file(tmp_path, 12 * MIB), "key")
+    assert sum(action.startswith("part") for action, _ in sink.requests) == 3
+    assert digest(sink.object) == digest(tmp_path / "source")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("upload_concurrency", 0),
+        ("upload_concurrency", -1),
+        ("upload_concurrency", 1.5),
+        ("upload_concurrency", True),
+        ("upload_part_size", 5 * MIB - 1),
+        ("upload_part_size", 5 * 1024 * MIB + 1),
+        ("upload_part_size", 5.5 * MIB),
+        ("upload_part_size", True),
+    ],
+)
+def test_upload_policy_refused(tmp_path, field, value):
+    with pytest.raises(ValueError, match=field):
+        litelink.new(
+            tmp_path,
+            "refused",
+            schema=pa.schema([("value", pa.int64())]),
+            config=LogConfig(**{field: value}),
+        )
+
+
+def test_upload_refuses_too_many_parts(tmp_path, sink):
+    source = Mock(spec=Path)
+    source.stat.return_value.st_size = 16 * MIB * 10_000 + 1
+    uploader = uploader_for("s3://bucket", options(sink))
+    with pytest.raises(ValueError, match="10,000 parts"):
+        uploader.upload(source, "s3://bucket/key")
+
+    assert sink.requests == []
+
+
+def test_upload_settings_follow_set_config(tmp_path, monkeypatch):
+    providers = []
+    original = uploader_for
+
+    def build(prefix, options, settings):
+        providers.append(settings)
+        return original(prefix, options, settings)
+
+    monkeypatch.setattr("litelink._published.uploader_for", build)
+    with litelink.new(
+        tmp_path, "settings", schema=pa.schema([("value", pa.int64())])
+    ) as log:
+        remote = log._published.require()
+        settings = LogConfig(upload_concurrency=2, upload_part_size=5 * MIB)
+        log.set_config(settings)
+        # Even an already-open handle asks the injected policy at each upload.
+        policy = log._buffer.config()
+        assert policy == settings
+        assert providers[-1]() == settings
+        assert remote._uploader is not None
+
+
+def test_hint_uses_uploader(tmp_path):
+    with litelink.new(
+        tmp_path, "hint", schema=pa.schema([("value", pa.int64())])
+    ) as log:
+        remote = log._published.require()
+        uploader = Mock()
+        payloads = []
+        uploader.upload.side_effect = lambda source, destination: payloads.append(
+            (source.read_bytes(), destination)
+        )
+        remote._uploader = uploader
+        remote.publish_pointer()
+        assert len(payloads) == 1
+        assert remote.metadata_location.endswith(
+            payloads[0][0].decode() + ".metadata.json"
+        )
+        assert payloads[0][1].endswith("/metadata/version-hint.text")

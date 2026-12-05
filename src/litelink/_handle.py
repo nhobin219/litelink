@@ -4780,6 +4780,8 @@ def validate(
         )
         raise ValueError(msg)
 
+    config.validate_upload()
+
     if config.compact_min_files < 2:
         msg = (
             f"compact_min_files must be at least 2: {config.compact_min_files}. "

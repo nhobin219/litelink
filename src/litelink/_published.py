@@ -160,7 +160,7 @@ class Published:
                             self._buffer.shape().table,
                             self._buffer.sort_by(),
                             published_catalog=self._catalog,
-                            uploader=uploader_for(uri, self._s3),
+                            uploader=uploader_for(uri, self._s3, self._buffer.config),
                             repair=repair,
                         )
                 except PublishedAbsent:

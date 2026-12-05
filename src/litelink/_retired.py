@@ -39,6 +39,7 @@ from litelink._table import (
     published_retired,
     shared_file_io,
 )
+from litelink._upload import uploader_for
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -131,6 +132,7 @@ def truncate(
             layout,
             catalog.register_table(layout.table_id, location),
             published,
+            uploader_for(published, options),
         )
 
         def unmoved() -> None:
