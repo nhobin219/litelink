@@ -7,7 +7,7 @@ rather than restates it.
 This project follows [Semantic Versioning](https://semver.org/). Before 1.0 the
 minor version carries breaking changes.
 
-## 0.15.2 — Unreleased
+## 0.15.2 — 2026-12-05
 
 ### Changed
 
