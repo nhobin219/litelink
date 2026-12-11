@@ -77,6 +77,34 @@ minor version carries breaking changes.
   compact role merges a backlog it failed on before, and logs a warning instead
   of raising when a run changed under it without a claim.
 
+- Two owners registering different files for one offset range no longer both land
+  ([#247](https://github.com/nhobin219/litelink/issues/247)). pyiceberg 0.12 retried
+  a commit that lost the compare-and-swap itself, up to 4 times, rebuilding it onto
+  the new head without re-running any of litelink's checks (coverage, straddle,
+  duplicate file), so both files landed and the range was served twice. Every table
+  now carries `commit.retry.num-retries = 0`, which a writer's `open` adds to the
+  staging table and a publish to the published one, so `LogTable._commit`'s own retry,
+  which reloads and re-runs the checks, owns every retry. `replace_range` and
+  `evict_below` lose the validation pyiceberg's retry ran, and check on each attempt
+  instead that the live files over their range are the ones the first attempt saw,
+  raising pyiceberg's `ValidationException` as before when not. `_commit` now makes 40
+  attempts with backoff capped at 800 ms instead of 8, about the budget the nested
+  loops gave: beside a sealer committing back to back (~8 commits a second, one
+  session), a maintainer cycling swap, eviction, property commit and expiry exhausted
+  8 attempts on 5–6 swaps and evictions in 20 s and 40 on none; at a seal every 100 ms
+  or slower, 8 never ran out. The check costs `replace_range` and `evict_below` one
+  walk of the current snapshot per attempt, one manifest at a time.
+
+  pyiceberg reads the property from the table, so 0.15.1 and 0.15.2 writers obey it
+  once a 0.15.3 writer has added it, and keep it. Measured: their register race then
+  lands one file, but their deletes replay a lost race instead of raising (evicted
+  rows kept in staging, or a merged file removed unqueued, after a lapsed claim), and
+  beside a back-to-back sealer an older maintainer exhausted its 8 attempts on 6–8
+  swaps in 20 s against 0–1 before; at a seal every 250 ms, on none. Finish the
+  rolling restart rather than run mixed versions. Nonbreaking patch: no API, schema,
+  layout or dependency change, and the property is standard Iceberg that 0.15 readers
+  and DuckDB ignore. Streamcast's floor moves to 0.15.3 to get the fix.
+
 ## 0.15.2 — 2026-12-05
 
 ### Changed

@@ -889,6 +889,47 @@ backoff; exhausting the retries is a legitimate outcome, and a caller looping ov
 has to treat a lost commit race as "not now" rather than as failure — nothing landed, and the
 work is still there next pass.
 
+**`_commit` owns every retry, and pyiceberg's is off** (#247). pyiceberg 0.12 retries a
+commit that lost the CAS itself, up to `commit.retry.num-retries` times (4 by default),
+whenever the transaction adds a snapshot, so on every `register`, `replace_range` and
+`evict_below`. That retry rebuilds the snapshot onto the new head without calling back into
+litelink, so none of `register`'s checks runs again: two owners registering different files
+for one range both landed, and the range was in two files at once. Every table therefore
+carries `commit.retry.num-retries = 0` in its properties (`METADATA_PROPERTIES`), which a
+writer's `open` adds to the staging table and a publish to the published one. pyiceberg reads
+it from the table at each commit, so a lost CAS raises, and `_commit` reloads and re-runs the
+whole operation, its checks included: the loser's `register` sees the range covered and adds
+nothing. Snapshot expiry, property and sort-order commits add no snapshot, so pyiceberg never
+retried them.
+
+The deletes lose something with that retry: pyiceberg validated, at serializable isolation,
+that nothing in the delete's range was added or removed since its first attempt, and raised
+`ValidationException` otherwise. `_commit` re-runs a delete by its filter, so on its own it
+would remove whatever is in the range by then: a merged output that landed there, which no
+deletion queue names, or a range eviction emptied, which a swap would refill. `replace_range`
+and `evict_below` run the same check on each attempt instead (the live files over the range,
+by path, must be the ones the first attempt saw) and raise the same exception. A seal appends
+above the span and a merge rewrites inside it, so the races a delete ordinarily loses leave
+its range as it was. The claims keep other passes off the range, so the check fires only once
+one lapsed.
+
+`_commit` makes 40 attempts with jittered backoff doubling from 20 ms and capped at 800 ms,
+about the 40 commits and ~14 s of expected waiting its eight attempts around pyiceberg's five
+used to give. Measured in one session against a sealer committing back to back (~8 a second),
+a maintainer cycling swap, eviction, property commit and expiry landed every commit with
+pyiceberg retrying, exhausted eight attempts on 5–6 swaps and evictions in 20 s without it,
+and exhausted none with forty. At a seal every 100 ms or slower, eight never ran out either.
+
+**A writer of 0.15.2 or earlier obeys the property too**, since pyiceberg reads it from the
+table, and keeps it, since `ensure_metadata_properties` adds only what it knows. Measured on
+0.15.1 and 0.15.2: their `_commit` re-runs `register`'s checks, so their register race lands one
+file where it landed both. Their deletes have no per-attempt check, so a swap or eviction that
+lost to a change in its range replays where pyiceberg's retry raised: evicted rows kept in
+staging, or a merged file removed that nothing queues. Both need a lapsed claim, and neither
+serves a row twice. Their eight attempts also run out sooner: beside a sealer committing back
+to back, an older maintainer exhausted them on 6–8 swaps in 20 s against 0–1 before; at a seal
+every 250 ms, on none. Upgrading every writer ends both.
+
 **Holding a claim is asked again at the commit, not only at the start.** A claim expires
 30 s after it is taken and a stall past the TTL is the threat the TTL exists for, so a pass
 that re-read its premise under the claim can still lose the claim before it commits — after
@@ -1482,9 +1523,11 @@ configuration changes the whole log, another merge its run); a claim lost mid-re
 the next renewal, before any commit (I6).
 
 The commit is built on the table re-read immediately before it, not on the snapshot the pass
-started from. Built on that one, the swap loses its first attempt to any seal, and pyiceberg's
-retry validates from the snapshot it started on, which expiry may have removed (`Cannot find
-starting snapshot`). Pinning that snapshot with a tag instead was rejected: two more commits
+started from. Built on that one, the swap loses its first attempt to any seal, and a
+pyiceberg retry validates from the snapshot it started on, which expiry may have removed
+(`Cannot find starting snapshot`). pyiceberg no longer retries (above), and the check
+`replace_range` runs on each attempt holds the paths, not the snapshot, so expiry cannot fail
+it; the re-read still keeps the first attempt's view to the milliseconds before the commit. Pinning that snapshot with a tag instead was rejected: two more commits
 per pass racing the seals, and a crash between tag and untag leaves a tag nothing removes,
 pinning its files for ever. The re-read narrows pyiceberg's own validation to the
 milliseconds before the commit, so step 4 replaces it over the pass: if anything removed,
