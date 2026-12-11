@@ -7,6 +7,34 @@ rather than restates it.
 This project follows [Semantic Versioning](https://semver.org/). Before 1.0 the
 minor version carries breaking changes.
 
+## 0.15.3 — Unreleased
+
+### Fixed
+
+- Bound a staging commit's manifest work by a 1 MiB manifest target rather than by
+  the table ([streamcast#295](https://github.com/nhobin219/streamcast/issues/295)).
+  With manifest merging on and pyiceberg's 8 MiB default target, every seal decoded
+  and rewrote one manifest naming every live file, and rolled the staging statistics
+  up from a list of all of them. A streamcast seal role at ~7,400 small staging files
+  was OOM-killed at 512 MiB this way. The staging and published tables now carry
+  `commit.manifest.target-size-bytes = 1048576`, which a writer's `open` (and a
+  publish, for the published table) adds to an existing table, and the staging rollup
+  folds one manifest at a time. Measured in one session on a 27-column table of 7,400
+  files of 17 KiB, a fresh process sealing five times: 0.15.2 peaks at 438.7 MiB
+  (RssAnon 330 MiB, 5.2 s a seal) with one 4.3 MiB manifest; this release peaks at
+  229–231 MiB (RssAnon 141 MiB, 2.4 s a seal) once the table is in 1 MiB manifests.
+  Import and open alone are 152 MiB.
+
+  An upgraded table keeps the manifest it already has until compaction or eviction
+  rewrites it, and a seal still decodes that one in full: 0.15.3 on the same table
+  built by 0.15.2 peaks at 339 MiB. Seal time still grows with the file count, since
+  the offset span and the rollup visit every manifest. A table holds one more
+  manifest per ~1 MiB of entries (about 1,700 files of that table); one under that
+  has a single manifest, as before. Nonbreaking patch: 0.15 readers and DuckDB read a
+  table of several manifests as standard Iceberg, and an older writer keeps the
+  property and commits within it, since pyiceberg reads it from the table. No schema, layout or
+  dependency change; streamcast's floor moves to 0.15.3 to get the bound.
+
 ## 0.15.2 — 2026-12-05
 
 ### Changed

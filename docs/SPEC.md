@@ -742,8 +742,21 @@ Merging is not a trade against write cost. Accumulated manifests slow every late
 since each rewrites a manifest list naming all of them: 60 seals ran at a 110 ms median
 unmerged against 65 ms merged.
 
-**It does couple the seal to the file count**, because merging rewrites a manifest holding
-every live file. That is what compaction already bounds — with compaction running the file
+**It does couple the seal to the file count**, in time though not in memory. Merging alone
+would rewrite a manifest holding every live file on every seal, so the table also sets
+`commit.manifest.target-size-bytes` to 1 MiB. pyiceberg packs manifests into bins of that size
+from the oldest end, so a full manifest is a bin of its own and is never rewritten, and a seal
+rewrites only the newest bin. Each walk a seal makes (the merge, the offset span, the staging
+rollup of §7) then holds at most one bin's entries at a time. Measured on a 27-column table of
+7,400 files of 17 KiB, a fresh process sealing five times peaked at 439 MiB with one 4.3 MiB
+manifest and at 230 MiB with five manifests of at most 1 MiB, and a seal took 5.2 s against
+2.4 s. The span and the rollup still visit every manifest, so seal time grows with the file
+count. A manifest written before the target arrived is larger than a bin and stays whole until
+compaction or eviction rewrites it; a seal decodes it in full, and the same table in that
+state peaked at 339 MiB. min-count 2 stays, because it is what merges each seal's one-entry
+manifest into the newest bin.
+
+That is what compaction already bounds — with compaction running the file
 count peaked at 11 and seals held a 82 ms median, while the same workload with compaction
 disabled reached 400 files and 426 ms seals. Worth knowing as a feedback loop: compaction
 falling behind makes sealing more expensive, not just reads.
@@ -1793,7 +1806,10 @@ staging window:
   only when its stamp is the version the read resolved; otherwise it rolls that version up
   itself (`LogTable.statistics_at`, cached per process by version). The stamp makes a late,
   missing or out-of-order store cost a rollup and never a wrong answer. Only the latest
-  version is kept: a read misses it only in the milliseconds around a commit.
+  version is kept: a read misses it only in the milliseconds around a commit. The rollup
+  folds the snapshot one manifest at a time rather than from a list of every live file, so
+  what it holds is one manifest's entries, which §4's manifest target bounds. Traced at 7,400
+  files in 1 MiB manifests, the list is 77 MiB and the fold 18 MiB.
 - **Published table:** a row in `buffer.db` describing what the published table holds **below**
   the staging table. The published leg reads only offsets under the staging table's `start`,
   and the published table's copy of the staging window would put its maximum timestamp at
