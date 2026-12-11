@@ -63,7 +63,7 @@ if TYPE_CHECKING:
     from pyiceberg.io import FileIO, InputStream
     from pyiceberg.manifest import DataFile as IcebergDataFile
     from pyiceberg.schema import Schema
-    from pyiceberg.table import Table
+    from pyiceberg.table import Table, Transaction
     from pyiceberg.table.metadata import TableMetadata
     from pyiceberg.table.snapshots import Snapshot
     from pyiceberg.typedef import Properties
@@ -113,7 +113,8 @@ METADATA_PROPERTIES = {
     # files was OOM-killed at its 512 MiB limit this way (streamcast#295).
     # Measured on a 27-column table of 7,400 17 KiB files, a fresh process
     # sealing five times peaks at 439 MiB with one 4.3 MiB manifest, and at
-    # 230 MiB once the table is in 1 MiB bins.
+    # 230 MiB once the table is in 1 MiB bins (192 MiB at 8,000 files once the
+    # duplicate-file check walks one bin at a time too, `LogTable._add_files`).
     #
     # 1 MiB bounds the rewrite: pyiceberg packs bins from the oldest manifest
     # with a lookback of one, so a full manifest is a bin of its own and is
@@ -2151,13 +2152,59 @@ class LogTable:
             self._refuse_straddle(start)
             added = True
             with self._table.transaction() as transaction:
-                transaction.add_files(paths)
+                self._add_files(transaction, paths)
                 if properties:
                     transaction.set_properties(properties)
 
         self._commit(add)
 
         return added
+
+    def _add_files(self, transaction: Transaction, paths: list[str]) -> None:
+        """`add_files`, with pyiceberg's duplicate-file check run here, one
+        manifest at a time.
+
+        The check is the same: a path the transaction's current snapshot
+        already names as a live data file is refused with the `ValueError`
+        pyiceberg raises, and after a staged `delete` (`replace_range`) that
+        snapshot is the post-delete one, as it is for pyiceberg. pyiceberg
+        reads data manifests only, and these tables have no others: its
+        `delete` falls back to copy-on-write and writes no delete files.
+
+        Only the walk differs. pyiceberg 0.12 maps every data manifest onto its
+        process-wide `ThreadPoolExecutor`, each worker decoding a whole
+        manifest before filtering it, so a commit holds about min(manifests,
+        workers) 1 MiB bins at once. A seal role at 54,000 files in 30
+        manifests peaked at 352 MiB on 12 workers and 626 MiB on 32, and at
+        187-190 MiB on either with this walk, which holds one.
+
+        Not a cap on pyiceberg's workers, though that would bound every
+        pyiceberg walk and not just this one: `max-workers` is read once, when
+        the first call in the process creates that executor, and never again
+        (`pyiceberg/utils/concurrent.py`). A library cannot order itself before
+        its host's first pyiceberg call, and a cap set from here would also
+        throttle the host's own pyiceberg work. Nor the check turned off,
+        which drops the guard against registering a file twice, every row of
+        it then served twice. Walking in turn cost no seal time where it was
+        measured: decoding in parallel bought none on an 8-CPU box
+        (docs/SPEC.md §4 has the figures).
+        """
+        candidates = set(paths)
+        referenced = [
+            data_file.file_path
+            for data_file in self._live_data_files(
+                transaction.table_metadata.current_snapshot()
+            )
+            if data_file.file_path in candidates
+        ]
+        if referenced:
+            msg = (
+                "Cannot add files that are already referenced by table, files: "
+                f"{', '.join(referenced)}"
+            )
+            raise ValueError(msg)
+
+        transaction.add_files(paths, check_duplicate_files=False)
 
     def _refuse_straddle(self, start: int | None) -> None:
         """Refuse a range that PARTIALLY overlaps what this table holds.
@@ -2256,7 +2303,7 @@ class LogTable:
         def swap() -> None:
             with self._table.transaction() as transaction:
                 transaction.delete(delete_filter=offset_in(start, end))
-                transaction.add_files(list(paths))
+                self._add_files(transaction, list(paths))
                 if properties:
                     transaction.set_properties(dict(properties))
 

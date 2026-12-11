@@ -21,9 +21,27 @@ minor version carries breaking changes.
   publish, for the published table) adds to an existing table, and the staging rollup
   folds one manifest at a time. Measured in one session on a 27-column table of 7,400
   files of 17 KiB, a fresh process sealing five times: 0.15.2 peaks at 438.7 MiB
-  (RssAnon 330 MiB, 5.2 s a seal) with one 4.3 MiB manifest; this release peaks at
-  229–231 MiB (RssAnon 141 MiB, 2.4 s a seal) once the table is in 1 MiB manifests.
-  Import and open alone are 152 MiB.
+  (RssAnon 330 MiB, 5.2 s a seal) with one 4.3 MiB manifest; the target alone brings
+  it to 229–231 MiB (RssAnon 141 MiB, 2.4 s a seal) once the table is in 1 MiB
+  manifests, and the duplicate-file check below to 192 MiB at 8,000 files. Import
+  and open alone are 152 MiB.
+
+  The duplicate-file check of `add_files` is litelink's own, one manifest at a time,
+  so the seal role's peak no longer grows with the file count. pyiceberg 0.12 runs it
+  over every manifest at once on its process-wide thread pool, min(32, CPUs + 4)
+  workers by default, each decoding a whole 1 MiB manifest, so the peak grew until
+  the manifests outnumbered the workers. litelink now runs the same check on the
+  committing thread and passes `check_duplicate_files=False`. A pyiceberg worker cap
+  was not used: pyiceberg reads it once, when the first call in the process builds
+  the pool, so a library cannot set it reliably for its host. Measured in one session
+  on a 27-column table, a fresh process sealing five times: at 54,000 files in 30
+  manifests, 352 MiB with pyiceberg's check on 12 workers and 626 MiB on 32, against
+  187–190 MiB with litelink's on either; at 8,000 files in 5 manifests, 229 MiB
+  against 192 MiB. Seals got faster, not slower: 12.9–13.4 s against 14.3–15.2 s at
+  54,000 files, 2.2–2.3 s against 2.4–2.5 s at 8,000. The check covers the publish
+  role's `register` and compaction's `replace_range` too. Compaction's `plan_files`
+  and the deletes of compaction and eviction still decode every manifest on
+  pyiceberg's pool, in the maintenance role.
 
   An upgraded table keeps the manifest it already has until compaction or eviction
   rewrites it, and a seal still decodes that one in full: 0.15.3 on the same table

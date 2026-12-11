@@ -746,17 +746,49 @@ unmerged against 65 ms merged.
 would rewrite a manifest holding every live file on every seal, so the table also sets
 `commit.manifest.target-size-bytes` to 1 MiB. pyiceberg packs manifests into bins of that size
 from the oldest end, so a full manifest is a bin of its own and is never rewritten, and a seal
-rewrites only the newest bin. Each walk a seal makes (the merge, the offset span, the staging
-rollup of §7) then holds at most one bin's entries at a time. Measured on a 27-column table of
-7,400 files of 17 KiB, a fresh process sealing five times peaked at 439 MiB with one 4.3 MiB
-manifest and at 230 MiB with five manifests of at most 1 MiB, and a seal took 5.2 s against
+rewrites only the newest bin. Each walk a seal makes (the merge, the duplicate-file check below,
+the offset span, the staging rollup of §7) then holds at most one bin's entries at a time.
+Measured on a 27-column table of 7,400 files of 17 KiB, a fresh process sealing five times
+peaked at 439 MiB with one 4.3 MiB manifest and at 230 MiB with five manifests of at most
+1 MiB (both with pyiceberg's duplicate-file check, below), and a seal took 5.2 s against
 2.4 s. The span and the rollup still visit every manifest, so seal time grows with the file
 count. A manifest written before the target arrived is larger than a bin and stays whole until
 compaction or eviction rewrites it; a seal decodes it in full, and the same table in that
 state peaked at 339 MiB. min-count 2 stays, because it is what merges each seal's one-entry
 manifest into the newest bin.
 
-That is what compaction already bounds — with compaction running the file
+**The duplicate-file check is litelink's, so it holds one manifest too.** `add_files` refuses
+a path the current snapshot already names. pyiceberg 0.12 runs that check by mapping every
+data manifest onto its process-wide thread pool, each worker decoding a whole manifest before
+filtering it, so it holds about min(manifests, workers) bins at once whatever the target. The
+pool defaults to min(32, CPUs + 4), counting the CPUs the process can see, not a container's
+CPU quota. `LogTable._add_files` runs the same check on the committing thread instead, through the
+walk the rollup uses, and passes `check_duplicate_files=False`; `register` (seal and publish)
+and compaction's `replace_range` both go through it. Measured on the 27-column table with
+54,000 files in 30 manifests of about 1 MiB, a fresh process sealing five times peaked at 352
+MiB with pyiceberg's check on 12 workers and 626 MiB on 32, and at 187–190 MiB with litelink's
+on either; at 8,000 files in 5 manifests, 229 MiB against 192 MiB. So the seal role's peak no
+longer grows with the file count: about 150 MiB is import and open, and the rest is one bin
+decoded at a time. A seal was faster, not slower: 12.9–13.4 s against 14.3–15.2 s at 54,000
+files, and 2.2–2.3 s against 2.4–2.5 s at 8,000. Decoding in parallel bought no time on that
+8-CPU box. On the published table, on object storage, a manifest the immutable-object cache
+does not hold is one GET in turn rather than in parallel. In steady state that is the newest
+bin; it is not measured against an object store. On a table still holding the one manifest
+0.15.2 grew, the check decodes it whole either way and changes little: 240.5 MiB against
+237.5 MiB in the session of the figures above, whose stand-in table puts that state below the
+339 MiB of the 7,400-file measurement.
+
+Capping pyiceberg's workers instead would bound every pyiceberg walk, but pyiceberg reads
+`max-workers` once, when the first call in the process builds the pool, and never resizes it,
+so a library cannot set it reliably for its host and would throttle the host's own pyiceberg
+work. Turning the check off would drop the guard against registering a file twice. The pool
+still decodes in parallel where litelink does not walk for itself: the merge of the newest bin
+(one bin, or a few when eviction leaves shrunk manifests beside it), the footers of the files
+being added, compaction's `plan_files`, and the deletes in compaction's `replace_range` and in
+eviction, which decode every manifest. Those last run in the maintenance role, not the seal
+role, and hold about min(manifests, workers) bins at once.
+
+The file count is what compaction already bounds — with compaction running the file
 count peaked at 11 and seals held a 82 ms median, while the same workload with compaction
 disabled reached 400 files and 426 ms seals. Worth knowing as a feedback loop: compaction
 falling behind makes sealing more expensive, not just reads.
