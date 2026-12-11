@@ -2370,6 +2370,12 @@ class LogTable:
         (#243). The merge already holds its files as `DataFile`s, listed live
         under its claim, so planning adds no selection. Taking a `DataFile`
         rather than a path keeps this to files a table listed.
+
+        `schema` uses the declared column widths so the row-group byte budget
+        matches the native files; Iceberg's canonical large types would widen
+        strings and move compaction's row-group cuts. Every slice of one merge
+        must share that schema because the output file is written in the first
+        slice's schema.
         """
         return _read_offsets(data_file.path, start, end, schema)
 
