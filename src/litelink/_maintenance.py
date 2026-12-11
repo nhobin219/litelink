@@ -34,7 +34,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from litelink._buffer import _NO_ROW_LIMIT, PUBLISHED_THROUGH_KEY, Buffer
-from litelink._claim import new_owner
+from litelink._claim import LOST, RENEW_EVERY_S, Renewal, new_owner
 from litelink._fs import stream_parquet
 from litelink._published import Published
 from litelink._statistics import rollup
@@ -92,8 +92,7 @@ def checkpoint(renew: Callable[[], bool] | None) -> None:
     somebody else owns these offsets now.
     """
     if renew is not None and not renew():
-        msg = "lost the claim on this range mid-pass"
-        raise RuntimeError(msg)
+        raise RuntimeError(LOST)
 
 
 def chunks(
@@ -146,9 +145,13 @@ def chunks(
         yield pa.Table.from_batches(held, schema=schema)
 
 
-def input_slices(data_file: DataFile) -> list[tuple[int, int]]:
-    """The offset ranges a merge reads `data_file` in: one per row group when
-    its row groups hold disjoint offsets, else the whole file.
+def input_slices(data_file: DataFile) -> list[tuple[DataFile, int, int]]:
+    """The offset ranges a merge reads `data_file` in, each with the file it
+    reads: one per row group when its row groups hold disjoint offsets, else
+    the whole file.
+
+    The file travels with its ranges so the merge reads it by name
+    (`LogTable.read_slice`), not by planning the table for the range.
 
     What bounds a merge's memory by a row group rather than by its largest
     input. A file `ingest` wrote is up to `target_compact_size` on disk — an
@@ -158,7 +161,7 @@ def input_slices(data_file: DataFile) -> list[tuple[int, int]]:
     row groups overlap — sorted end to end by `sort_by` — is read whole; such
     files are seals, or were written by a version that bounded them by memory.
     """
-    whole = [(data_file.start, data_file.end)]
+    whole = [(data_file, data_file.start, data_file.end)]
     try:
         meta = pq.ParquetFile(data_file.path).metadata
         column = meta.schema.to_arrow_schema().get_field_index("litelink_offset")
@@ -180,7 +183,7 @@ def input_slices(data_file: DataFile) -> list[tuple[int, int]]:
     ranges[0] = (data_file.start, ranges[0][1])
     ranges[-1] = (ranges[-1][0], data_file.end)
 
-    return ranges
+    return [(data_file, lo, hi) for lo, hi in ranges]
 
 
 def row_groups(
@@ -696,11 +699,11 @@ class Maintenance:
         several cut at `target_compact_size`: `(rel_path, start, end, bytes)`
         for each, in offset order.
 
-        The inputs are read one at a time, in offset order, through the table,
-        as every read of it is. Every `target_row_group_size` of them is sorted
-        by `sort_by` and written as one row group — so memory is a row group's
-        worth whatever the file's size, and an offset range stays inside one
-        or two row groups (see `DEFAULT_ROW_GROUP_SIZE`).
+        The inputs are read one at a time, in offset order, each from the file
+        the run names (`LogTable.read_slice`). Every `target_row_group_size` of
+        them is sorted by `sort_by` and written as one row group — so memory is
+        a row group's worth whatever the file's size, and an offset range stays
+        inside one or two row groups (see `DEFAULT_ROW_GROUP_SIZE`).
 
         A file is cut when the writer's own `tell()` reaches the target, and
         only at an input's end (`row_groups`), so the files' offset ranges are
@@ -711,13 +714,23 @@ class Maintenance:
         config = self.config
         target = config.compact_size
         tally = _Tally()
-        # Read through the table, as every read of it is — so the rows come out
-        # typed as a scan types them — one row group at a time: `input_slices`
-        # names each row group's offsets, and the scan's statistics skip the
-        # rest of the file. `scan_range` restores types without pyiceberg's
-        # projection, which loses collection validity (#238). Its batch reader
-        # also casts filtered maps through Arrow's unsafe path before 26.0.0
-        # (apache/arrow#51029); the shared null-aware cast rebuilds them instead.
+        # Read from the run's own files, restored as a scan restores them — so
+        # the rows come out typed as a scan types them — one row group at a
+        # time: `input_slices` names each row group's offsets, and the Parquet
+        # statistics skip the rest of the file. `read_slice` restores types
+        # without pyiceberg's projection, which loses collection validity
+        # (#238). Its batch reader also casts filtered maps through Arrow's
+        # unsafe path before 26.0.0 (apache/arrow#51029); the shared null-aware
+        # cast rebuilds them instead.
+        #
+        # By name, not by planning the table for each slice. The run's files
+        # are the ones `_rewrite_run` re-read live under the claim, and they
+        # stay live while it holds: eviction claims `[0, boundary)` and another
+        # merge claims its run, so neither can drop them, and a lost claim
+        # raises at the next renewal, before any commit (I6). A plan per slice
+        # decodes the whole manifest each time — N × N entries for N inputs —
+        # and reads a snapshot this pass does not hold, which expiry ends
+        # while a long pass is still reading it (#243).
         #
         # Each slice in OFFSET order before it is split, so an input larger
         # than a row group — a seal bigger than `target_row_group_size`, or a
@@ -733,13 +746,24 @@ class Maintenance:
         # release added must come back in it too (§9).
         schema = self._buffer.shape().table
 
-        def read(lo: int, hi: int) -> list[pa.RecordBatch]:
-            return (
-                table.scan_range(lo, hi, schema).sort_by("litelink_offset").to_batches()
+        # Renewed by time, after every input, as well as by `checkpoint` after
+        # every row group. A row group is `target_row_group_size` of Arrow, and
+        # gathering one from thousands of small inputs outlasts the TTL; an
+        # `open` anywhere then recovers the lapsed range from under the merge.
+        renewal = Renewal(renew, RENEW_EVERY_S, time.monotonic)
+
+        def read(data_file: DataFile, lo: int, hi: int) -> list[pa.RecordBatch]:
+            batches = (
+                table.read_slice(data_file, lo, hi, schema)
+                .sort_by("litelink_offset")
+                .to_batches()
             )
+            renewal()
+
+            return batches
 
         head = read(*slices[0])
-        inputs = itertools.chain([head], (read(lo, hi) for lo, hi in slices[1:]))
+        inputs = itertools.chain([head], (read(*s) for s in slices[1:]))
         del head  # held by `inputs` only until it moves past it
 
         # Where a file may end: between inputs, and below the published
@@ -751,7 +775,7 @@ class Maintenance:
         # re-cuts a staging straddler.
         floor = self.published_through() + 1
         file_ends = {f.end for f in run}
-        slice_ends = sorted(hi for _, hi in slices)
+        slice_ends = sorted(hi for _, _, hi in slices)
 
         outputs: list[tuple[str, int, int, int]] = []
         with contextlib.ExitStack() as stack:
@@ -814,7 +838,8 @@ class Maintenance:
         renew: Callable[[], bool],
     ) -> None:
         """Replace the run with its outputs in the staging table, and record
-        them."""
+        them — or, if the run is no longer exactly what the table holds over
+        its range, queue the outputs and commit nothing."""
         start, end = run[0].start, run[-1].end
         # Checked between writing and committing, because those are the two
         # halves a lapsed lease separates. A run outlasting the TTL lets
@@ -822,6 +847,38 @@ class Maintenance:
         # commit would then land anyway, leaving the table pointing at files
         # that no longer exist while the sources it superseded drain away.
         checkpoint(renew)
+
+        # The commit is built on a fresh read, and the premise is re-read on
+        # it. `_rewrite_run` read the table once, under the claim, and the
+        # merge since may have outlasted `staging_snapshot_retention`. Built on
+        # that snapshot, the swap loses its first attempt to any seal, and
+        # pyiceberg's retry validates from the snapshot it started on — which
+        # expiry has removed: `Cannot find starting snapshot`, raised as a
+        # validation error `_commit` does not retry (#243).
+        #
+        # The reload narrows pyiceberg's own validation to the milliseconds
+        # before the commit, so the check here is what replaces it over the
+        # pass: the live files over `[start, end)` must still be exactly the
+        # run. Anything else — a file evicted, merged or added in the range —
+        # and the swap would commit rows another operation removed, or drop
+        # rows it added (I8; SPEC §4a). The claim keeps every other pass
+        # off this range, so this finds a change only if something wrote
+        # without one; it is checked anyway, because the cost of trusting that
+        # wrongly is rows put back that eviction removed.
+        table.reload()
+        held = {f.path for f in table.data_files() if f.start < end and f.end > start}
+        if held != {f.path for f in run}:
+            _log.warning(
+                "staging [%d, %d) changed while it was merged; nothing committed,"
+                " and the next pass plans it again",
+                start,
+                end,
+            )
+            # Never referenced, so drain deletes them after the grace (I2);
+            # `_rewrite_run` then clears their compaction claims.
+            self._enqueue(str(self._layout.absolute(r)) for r, _, _, _ in outputs)
+
+            return
 
         # Queued BEFORE the commit that supersedes them, not after. A crash in
         # between used to lose the only record of these paths — recovery clears

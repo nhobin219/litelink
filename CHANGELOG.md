@@ -7,6 +7,34 @@ rather than restates it.
 This project follows [Semantic Versioning](https://semver.org/). Before 1.0 the
 minor version carries breaking changes.
 
+## Unreleased
+
+### Fixed
+
+- A compaction pass over a backlog of small staging files no longer outlives its
+  own snapshot ([#243](https://github.com/nhobin219/litelink/issues/243),
+  [streamcast#295](https://github.com/nhobin219/streamcast/issues/295)). A merge
+  planned the whole table once per input, N × N manifest entries for N inputs, so
+  a pass over thousands of seals ran past `staging_snapshot_retention` and failed
+  every time: `Failed to open local file …snap-*.avro` once the clean role
+  drained the snapshot it planned from, `Cannot find starting snapshot` when its
+  commit retried from an expired one, or `lost the claim on this range mid-pass`
+  when any `open` recovered a claim renewed only per 64 MiB row group. A merge
+  now reads each input from the file its run names (`LogTable.read_slice`),
+  renews its claim by time after every input (`Renewal`, every 10 s), and builds
+  its commit on the table re-read immediately before it, committing nothing if
+  the live files over its range are no longer exactly its run (SPEC §4a, §6).
+  One `compact()` over a synthetic staging table of 4,001 published seals (50
+  rows, ~11.8 KB each, 27 columns, one merged manifest), same session on one
+  8-vCPU ARM64 pod: 1,183.3 s with 4,001 `plan_files` calls before, 24.0 s with
+  none after; peak RSS 450.0 MiB before and 436.3 MiB after, 302 MiB of it
+  resident before the pass in both. At 1,001 seals: 78.4 s to 6.4 s, 274.8 MiB
+  to 267.1 MiB.
+  Nonbreaking patch: no API, schema, layout, persisted state or dependency
+  change, and no consumer pin moves; any version reads the result. Streamcast's
+  compact role merges a backlog it failed on before, and logs a warning instead
+  of raising when a run changed under it without a claim.
+
 ## 0.15.2 — 2026-12-05
 
 ### Changed
