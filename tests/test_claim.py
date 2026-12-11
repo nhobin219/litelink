@@ -21,7 +21,7 @@ import pytest
 
 import litelink
 from litelink import LogConfig, WriteHandle
-from litelink._claim import Claim, new_owner
+from litelink._claim import Claim, Renewal, new_owner
 from litelink._handle import EVERYTHING
 from litelink._layout import Layout
 from litelink._sqlite import SqliteBackend
@@ -595,3 +595,43 @@ def test_a_stop_signal_during_failed_claim_cleanup_propagates(tmp_path: Path) ->
             assert errors == []
         finally:
             backend._writer = real
+
+
+def test_renewal_renews_only_when_due() -> None:
+    """`Renewal` asks after every step and renews once per `every` of its clock:
+    at the first call, whatever the clock says, then each time `every` has
+    passed since the last renewal. A renewal that finds the claim taken raises,
+    as `checkpoint` does.
+
+    Falsify by renewing on every call, or never after the first: the count
+    differs. Falsify the raise by ignoring `renew`'s answer.
+    """
+    now = [100.0]
+    answers: list[bool] = []
+
+    def renew() -> bool:
+        answers.append(True)
+
+        return True
+
+    renewal = Renewal(renew, 10.0, lambda: now[0])
+    renewal()
+    assert len(answers) == 1, "the first call renews"
+
+    for step in (3.0, 3.0, 3.0):
+        now[0] += step
+        renewal()
+
+    assert len(answers) == 1, "9 s of a 10 s interval renews nothing"
+
+    now[0] += 1.0
+    renewal()
+    assert len(answers) == 2, "due at 10 s since the last renewal"
+
+    now[0] += 9.9
+    renewal()
+    assert len(answers) == 2, "the interval counts from the renewal, not the start"
+
+    lost = Renewal(lambda: False, 10.0, lambda: now[0])
+    with pytest.raises(RuntimeError, match="lost the claim"):
+        lost()

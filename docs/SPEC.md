@@ -852,6 +852,12 @@ before its commit and refuses to carry on if it no longer holds the range. Note 
 the same as "expired": an expired claim nobody has taken may still be renewed, and what ends
 a claim is the taker deleting its row.
 
+**A pass with many short steps renews by time.** Renewing per unit of work keeps a claim only
+while each unit is shorter than the TTL, and a merge's unit, the row group, is sized for memory:
+gathered from thousands of small inputs, one takes longer than the TTL many times over. The
+merge therefore also calls a `Renewal` after every input, which renews once a third of the TTL
+has passed on a monotonic clock, and raises as `checkpoint` does when the claim was taken (§6).
+
 **Each pass renews its own claim, and only its own.** No caller passes a renewal callback down,
 which is why the public routines take no `heartbeat`: a pass's pre-commit check must answer for
 the range it is about to commit, not for some outer claim.
@@ -1395,7 +1401,7 @@ only inside an unfinished file, which the next flushed publish would have to upl
 So under a flushing maintainer the newest seals stay as they are until a flush publishes them —
 `advance(flush=True)` publishes before it compacts — and a log that stops flushing merges the
 seals after the floor on their own once they fill a target, so it is never stuck. The merge streams: it reads its
-inputs one at a time in offset order, gathers whole inputs up to `target_row_group_size`
+inputs one at a time in offset order, each from the file its run names, gathers whole inputs up to `target_row_group_size`
 (default 64 MiB of Arrow), sorts that by `sort_by` and writes it as one row group. Peak memory
 is about 2.5× the row group, whatever the file's size — measured at 285 MB writing a 512 MB file
 that held 6.6 GiB of Arrow, where the same file sorted whole in memory would need about 17 GB.
@@ -1412,15 +1418,45 @@ between inputs, never inside one that fits, so their offset ranges stay disjoint
 2. Stream them in offset order, target_row_group_size at a time; sort each by `sort_by` and
    write it as one row group, cutting a new file at target_compact_size on disk, between inputs.
 3. Verify the row count and the offset extent against the sources.
-4. staging.overwrite(table, overwrite_filter=(offset >= start) & (offset < end))  -- one snapshot
+4. Re-read the table; unless the live files over [start, end) are exactly the stretch, queue
+   the outputs for deletion and stop.
+5. staging.overwrite(table, overwrite_filter=(offset >= start) & (offset < end))  -- one snapshot
 ```
+
+**A merge reads its run by name, and commits on a fresh read.** Each input is read from the
+data file the run names, not by planning the table for its offsets: a plan reads the
+snapshot's manifest list and every entry of its manifest, so planning per input costs N × N
+entry decodes for N inputs. On a backlog of thousands of small seals that is 99% of the pass,
+and a pass that long outlives `staging_snapshot_retention`: the clean role expires and drains
+the snapshot it plans from, and the pass fails opening its manifest list
+([#243](https://github.com/nhobin219/litelink/issues/243)). The run's files are the ones the
+pass re-read live under its claim, and they cannot leave the table while the claim holds,
+because every removal claims the range first (eviction `[0, boundary)`, truncation and the
+configuration changes the whole log, another merge its run); a claim lost mid-read raises at
+the next renewal, before any commit (I6).
+
+The commit is built on the table re-read immediately before it, not on the snapshot the pass
+started from. Built on that one, the swap loses its first attempt to any seal, and pyiceberg's
+retry validates from the snapshot it started on, which expiry may have removed (`Cannot find
+starting snapshot`). Pinning that snapshot with a tag instead was rejected: two more commits
+per pass racing the seals, and a crash between tag and untag leaves a tag nothing removes,
+pinning its files for ever. The re-read narrows pyiceberg's own validation to the
+milliseconds before the commit, so step 4 replaces it over the pass: if anything removed,
+merged or added a file in the range, the merge commits nothing — otherwise the swap would put
+back rows eviction removed (I8) — and the next pass plans again.
+
+**The claim is renewed by time as well as by row group.** A row group is
+`target_row_group_size` of Arrow, and gathering one from thousands of small inputs outlasts the
+30 s TTL; any `open` then recovers the lapsed range from under the merge. So the merge also
+asks after every input, and renews once a third of the TTL has passed since the last renewal
+(`Renewal`): at most one SQLite write every 10 s, however many inputs.
 
 Only the staging table is compacted. The output reaches the published table later, as an
 ordinary file `publish` pushes (§5).
 
 Compaction preserves the complete value at each offset, including null versus empty
-collections at every nesting depth (I17). Iceberg plans the source files against the
-current snapshot; native Parquet offset filters prune row groups, and the same
+collections at every nesting depth (I17). Each source file is read by name, as above;
+native Parquet offset filters prune row groups, and the same
 null-aware Arrow cast as §7 restores the log's declared schema, read once per merge.
 The declared types are the widths sealing writes, so the row-group byte budget stays
 consistent, and every slice of a merge comes back in the one schema its output is

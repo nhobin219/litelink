@@ -6,16 +6,21 @@ import json
 import os
 import random
 import threading
+import time
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from pyiceberg.catalog.sql import SqlCatalog
+from pyiceberg.table import DataScan
 
 import litelink
+import litelink._claim as claims
 import litelink._maintenance as maintenance
 from litelink._claim import EVERYTHING, Claim, new_owner
 from litelink._config import DEFAULT_COMPACT_SIZE
@@ -25,6 +30,9 @@ from litelink._maintenance import _covered, merges, stable_prefix, stretches
 from litelink._table import DataFile
 from tests.conftest import sqlite_backend
 from tests.test_log import SCHEMA, open_log, read_all, rows
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def seal_files(log: WriteHandle, count: int, per_file: int = 4) -> None:
@@ -1248,6 +1256,245 @@ def test_a_merge_will_not_resurrect_rows_evicted_since_it_chose_its_run(
         assert len(read_all(log)) == remaining, (
             "the merge put back rows eviction had removed"
         )
+
+
+# -- a merge over a long run: read by name, renewed by time, fresh commit -------
+
+
+def merge_due(tmp_path: Path, files: int, **config: Any) -> WriteHandle:
+    """A log of `files` small seals whose open stretch is due at once: a 1 KiB
+    step decides WHEN, not what is read."""
+    log = open_log(
+        tmp_path,
+        LogConfig(target_seal_size=1 << 30, target_compact_step_size=1024, **config),
+    )
+    seal_files(log, files)
+
+    return log
+
+
+def offsets(log: WriteHandle) -> list[int]:
+    return sorted(log.scan().read_all()["litelink_offset"].to_pylist())
+
+
+def on_read(
+    monkeypatch: pytest.MonkeyPatch,
+    before: dict[int, Callable[[], None]] | None = None,
+    after: Callable[[int], None] | None = None,
+) -> list[int]:
+    """Hook each Parquet read a merge makes of an input: `before[n]` runs before
+    the n-th (from 1), `after(n)` after each. Reads the hooks themselves make
+    are passed straight through, so another handle can work inside one."""
+    real = pq.read_table
+    count: list[int] = []
+    busy: list[bool] = []
+
+    def read_table(*args: Any, **kwargs: Any) -> pa.Table:
+        if busy:
+            return real(*args, **kwargs)
+
+        busy.append(True)
+        try:
+            n = len(count) + 1
+            if before is not None and n in before:
+                before[n]()
+
+            out = real(*args, **kwargs)
+            count.append(n)
+            if after is not None:
+                after(n)
+
+        finally:
+            busy.clear()
+
+        return out
+
+    monkeypatch.setattr(pq, "read_table", read_table)
+
+    return count
+
+
+def test_a_merge_plans_the_table_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A merge reads each input from the `DataFile` its run names, so writing it
+    plans the table not at all. Planning per input decodes the whole manifest
+    each time: N × N entries for N inputs, 99% of an hour-long pass at 4,000
+    files (#243).
+
+    Falsify by reading each slice through `scan_range` again in `_write_merge`:
+    one plan per input, 40.
+    """
+    with merge_due(tmp_path, 40) as log:
+        writing: list[bool] = []
+        plans: list[int] = []
+        real_plan = DataScan.plan_files
+        real_write = maintenance.Maintenance._write_merge
+
+        def plan_files(self: DataScan) -> Any:
+            if writing:
+                plans.append(1)
+
+            return real_plan(self)
+
+        def write_merge(self: maintenance.Maintenance, *args: Any) -> Any:
+            writing.append(True)
+            try:
+                return real_write(self, *args)
+            finally:
+                writing.clear()
+
+        monkeypatch.setattr(DataScan, "plan_files", plan_files)
+        monkeypatch.setattr(maintenance.Maintenance, "_write_merge", write_merge)
+        log.compact()
+
+        assert log.staging_files() == 1, "the run must have merged"
+        assert len(plans) == 0, f"planned the table {len(plans)} times mid-merge"
+        assert offsets(log) == list(range(1, 161))
+
+
+def test_a_merge_outlives_the_snapshot_it_started_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process seals, expires and drains while the merge reads, as the
+    clean role does once a pass outlasts `staging_snapshot_retention` (I6). The
+    merge reads its files by name, so the drained manifest list of the snapshot
+    it started from is never opened, and it commits.
+
+    Falsify by reading each slice through `scan_range` in `_write_merge`: the
+    next input's plan opens the drained `snap-*.avro` (`FileNotFoundError`).
+    """
+    with merge_due(tmp_path, 12, staging_snapshot_retention=timedelta(0)) as log:
+
+        def expire_and_drain() -> None:
+            with litelink.open(tmp_path, "s") as other:
+                other.extend(rows(1, start=999))
+                other.seal(flush=True)
+                other.reclaim("staging")
+
+        on_read(monkeypatch, before={3: expire_and_drain})
+        log.compact()
+
+        assert log.staging_files() == 2, "the run merged, and the late seal stands"
+        assert offsets(log) == list(range(1, 50)), "every offset once, the late one too"
+
+
+def test_a_merge_commits_after_its_starting_snapshot_expired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process seals and expires (no drain) between the merge's writing
+    and its commit. The swap is built on the table re-read before it, so its
+    retry after losing to the seal starts from a snapshot that still exists.
+
+    Falsify by deleting the `table.reload()` before the premise check in
+    `_commit_merge`: the swap is built on the snapshot the pass started from,
+    loses to the seal, and pyiceberg's retry raises `ValidationException:
+    Cannot find starting snapshot`.
+    """
+    with merge_due(tmp_path, 12) as log:
+        real = maintenance.Maintenance._commit_merge
+
+        def commit_merge(self: maintenance.Maintenance, *args: Any) -> None:
+            with litelink.open(tmp_path, "s") as other:
+                other.extend(rows(1, start=999))
+                other.seal(flush=True)
+                other._table.expire_snapshots_older_than(datetime.now(UTC))
+
+            real(self, *args)
+
+        monkeypatch.setattr(maintenance.Maintenance, "_commit_merge", commit_merge)
+        log.compact()
+
+        assert log.staging_files() == 2, "the run merged, and the late seal stands"
+        assert offsets(log) == list(range(1, 50))
+        assert not log._buffer.pending_outputs(), "the merge's claim is cleared"
+
+
+def test_a_slow_merge_keeps_its_claim_against_an_opening_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """31 s pass between inputs, past the 30 s TTL, and after the second input
+    another handle opens the log, as a seal role restarted after an OOM kill
+    does. Opening recovers every lapsed claim; the merge renews by time after
+    each input, so its claim is live, and `recover()` leaves its output alone.
+
+    Falsify by not calling `renewal()` after each read in `_write_merge`: the
+    only renewal is per row group, one for all 12 inputs, so the claim has
+    lapsed, the opening handle takes it and queues the output, and the merge
+    raises `lost the claim on this range mid-pass`.
+    """
+    with merge_due(tmp_path, 12) as log:
+        skew = [0.0]
+        real_now, real_monotonic = claims._now_ms, time.monotonic
+        # Both clocks, as real time passing moves both: the claim's expiry
+        # is on `_now_ms`, the renewal's schedule on `time.monotonic`.
+        monkeypatch.setattr(claims, "_now_ms", lambda: real_now() + int(skew[0] * 1000))
+        monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + skew[0])
+
+        def opened() -> None:
+            litelink.open(tmp_path, "s").close()
+
+        def slow(_: int) -> None:
+            skew[0] += 31.0
+
+        reads = on_read(monkeypatch, before={3: opened}, after=slow)
+        log.compact()
+
+        assert len(reads) == 12, "one read per input"
+        assert log.staging_files() == 1, "the merge committed"
+        (merged,) = log._table.data_files()
+        assert Path(merged.path).exists()
+        queued = set(log._buffer.queued_deletions())
+        assert log._maintenance._key(merged.path) not in queued, (
+            "the opening handle recovered the live merge's output"
+        )
+        assert offsets(log) == list(range(1, 49))
+
+
+def test_a_merge_aborts_when_its_run_changed_before_the_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run file leaves the table between the merge's writing and its commit,
+    through an eviction that took no claim. The merge re-reads the table and
+    finds the live files over its range are no longer its run: it commits
+    nothing, queues its outputs, and puts back no evicted row (I8).
+
+    Without the re-read, pyiceberg refuses this swap too, by raising
+    (`ValidationException: Deleted data files were found`): it validates from
+    the snapshot the pass started on. The re-read narrows that window to
+    milliseconds, so the premise check is what refuses it. Falsify by deleting
+    the check in `_commit_merge` and keeping the reload: the swap commits the
+    evicted rows back.
+    """
+    with merge_due(tmp_path, 12) as log:
+        run = log._table.data_files()
+        real = maintenance.Maintenance._commit_merge
+        written: list[list[tuple[str, int, int, int]]] = []
+
+        def commit_merge(
+            self: maintenance.Maintenance,
+            table: Any,
+            files: list[DataFile],
+            outputs: list[tuple[str, int, int, int]],
+            renew: Any,
+        ) -> None:
+            written.append(outputs)
+            with litelink.open(tmp_path, "s") as other:
+                other._table.evict_below(run[2].end)
+
+            real(self, table, files, outputs, renew)
+
+        monkeypatch.setattr(maintenance.Maintenance, "_commit_merge", commit_merge)
+        log.compact()
+
+        log._table.reload()
+        assert [f.path for f in log._table.data_files()] == [f.path for f in run[3:]]
+        assert offsets(log) == list(range(run[3].start, 49)), "no evicted row is back"
+        (outputs,) = written
+        queued = set(log._buffer.queued_deletions())
+        assert outputs, "the merge wrote before it re-read"
+        assert all(rel in queued for rel, _, _, _ in outputs), "outputs left unnamed"
+        assert not log._buffer.pending_outputs(), "the merge's claim is cleared"
 
 
 def test_the_coverage_walk_agrees_with_the_offsets_it_stands_for() -> None:

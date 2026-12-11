@@ -437,15 +437,17 @@ def test_merging_a_loads_tail_reads_it_a_row_group_at_a_time(
         log.seal(flush=True)
 
         read: list[int] = []
-        scan_range = litelink._table.LogTable.scan_range
+        read_slice = litelink._table.LogTable.read_slice
 
-        def spy(self: Any, start: int, end: int, schema: pa.Schema) -> pa.Table:
-            got = scan_range(self, start, end, schema)
+        def spy(
+            self: Any, data_file: Any, start: int, end: int, schema: pa.Schema
+        ) -> pa.Table:
+            got = read_slice(self, data_file, start, end, schema)
             read.append(got.nbytes)
 
             return got
 
-        monkeypatch.setattr(litelink._table.LogTable, "scan_range", spy)
+        monkeypatch.setattr(litelink._table.LogTable, "read_slice", spy)
         log.compact(flush=True)
         monkeypatch.undo()
 
