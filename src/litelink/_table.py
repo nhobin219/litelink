@@ -50,13 +50,20 @@ from litelink._statistics import TierStatistics, rollup
 from litelink._upload import Uploader, upload_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+    from collections.abc import (
+        Callable,
+        Collection,
+        Iterable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
     from datetime import datetime
 
     from pyiceberg.io import FileIO, InputStream
     from pyiceberg.manifest import DataFile as IcebergDataFile
     from pyiceberg.schema import Schema
-    from pyiceberg.table import Table
+    from pyiceberg.table import Table, Transaction
     from pyiceberg.table.metadata import TableMetadata
     from pyiceberg.table.snapshots import Snapshot
     from pyiceberg.typedef import Properties
@@ -100,6 +107,36 @@ METADATA_PROPERTIES = {
     # stream that seals every few minutes.
     "commit.manifest-merge.enabled": "true",
     "commit.manifest.min-count-to-merge": "2",
+    # But one manifest per table means a merge rewrites every live entry, and
+    # a seal decodes and re-writes all of them: ~600 B of Avro and several KB
+    # of Python objects per data file. A streamcast seal role at ~7,400 staging
+    # files was OOM-killed at its 512 MiB limit this way (streamcast#295).
+    # Measured on a 27-column table of 7,400 17 KiB files, a fresh process
+    # sealing five times peaks at 439 MiB with one 4.3 MiB manifest, and at
+    # 230 MiB once the table is in 1 MiB bins (192 MiB at 8,000 files once the
+    # duplicate-file check walks one bin at a time too, `LogTable._add_files`).
+    #
+    # 1 MiB bounds the rewrite: pyiceberg packs bins from the oldest manifest
+    # with a lookback of one, so a full manifest is a bin of its own and is
+    # never rewritten, and a commit rewrites only the newest bin, about 1,700
+    # entries of that table. A bin closes once it is within one new manifest
+    # (its Avro header, a few KB) of the target. The cost is one more manifest
+    # per bin rather than one per table, which every planner and walk opens; a
+    # table under one bin has one, as before. pyiceberg's 8 MiB default bounds it too, but only at
+    # ~13,000 files of that table, past where the seal role already died.
+    #
+    # min-count 2 stays: it is what merges the new one-entry manifest into the
+    # newest bin on every commit. Raising it lets small manifests pile up
+    # between merges, which is the 60-manifest cost above, and the target
+    # alone already bounds what a merge rewrites.
+    #
+    # pyiceberg (0.12) reads the target from the table, not from this dict, so
+    # an older litelink writer commits within it too once a writer of this one
+    # has added it (`ensure_metadata_properties`). A manifest written before then
+    # is larger than a bin and stays whole until compaction or eviction
+    # rewrites it, and a seal still decodes it in full for the span and the
+    # rollup: 339 MiB at 7,400 files in that state.
+    "commit.manifest.target-size-bytes": "1048576",
 }
 
 
@@ -1594,7 +1631,16 @@ class LogTable:
                 return None
 
             if self._statistics_at != location:
-                self._statistics = rollup("staging", *self.live_files())
+                # Folded one manifest at a time, never from `live_files`' list:
+                # that holds every live file with every column's bounds at
+                # once, on every staging commit. Traced at 7,400 files in
+                # 1 MiB bins, 77 MiB for the list against 18 MiB folded. One
+                # manifest is at most the target in `METADATA_PROPERTIES`.
+                self._statistics = rollup(
+                    "staging",
+                    self._table.schema(),
+                    self._live_data_files(self._table.current_snapshot()),
+                )
                 self._statistics_at = location
 
             return self._statistics
@@ -1606,20 +1652,25 @@ class LogTable:
         count and every column come from one snapshot and cannot disagree.
         """
         with self._lock:
-            snapshot = self._table.current_snapshot()
-            entries = (
-                []
-                if snapshot is None
-                else [
-                    entry.data_file
-                    for manifest in snapshot.manifests(self._table.io)
-                    for entry in manifest.fetch_manifest_entry(
-                        self._table.io, discard_deleted=True
-                    )
-                ]
-            )
+            entries = list(self._live_data_files(self._table.current_snapshot()))
 
             return self._table.schema(), entries
+
+    def _live_data_files(self, snapshot: Snapshot | None) -> Iterator[IcebergDataFile]:
+        """`snapshot`'s live data files, decoding one manifest at a time.
+
+        Live entries are ADDED plus EXISTING. A caller that folds them holds
+        one manifest's entries, not the table's; it consumes this under the
+        lock, with the schema, so both come from one snapshot.
+        """
+        if snapshot is None:
+            return
+
+        for manifest in snapshot.manifests(self._table.io):
+            for entry in manifest.fetch_manifest_entry(
+                self._table.io, discard_deleted=True
+            ):
+                yield entry.data_file
 
     def _name(self, path: object) -> str:
         """How this table names a file: a plain path for the staging table, the
@@ -2101,13 +2152,59 @@ class LogTable:
             self._refuse_straddle(start)
             added = True
             with self._table.transaction() as transaction:
-                transaction.add_files(paths)
+                self._add_files(transaction, paths)
                 if properties:
                     transaction.set_properties(properties)
 
         self._commit(add)
 
         return added
+
+    def _add_files(self, transaction: Transaction, paths: list[str]) -> None:
+        """`add_files`, with pyiceberg's duplicate-file check run here, one
+        manifest at a time.
+
+        The check is the same: a path the transaction's current snapshot
+        already names as a live data file is refused with the `ValueError`
+        pyiceberg raises, and after a staged `delete` (`replace_range`) that
+        snapshot is the post-delete one, as it is for pyiceberg. pyiceberg
+        reads data manifests only, and these tables have no others: its
+        `delete` falls back to copy-on-write and writes no delete files.
+
+        Only the walk differs. pyiceberg 0.12 maps every data manifest onto its
+        process-wide `ThreadPoolExecutor`, each worker decoding a whole
+        manifest before filtering it, so a commit holds about min(manifests,
+        workers) 1 MiB bins at once. A seal role at 54,000 files in 30
+        manifests peaked at 352 MiB on 12 workers and 626 MiB on 32, and at
+        187-190 MiB on either with this walk, which holds one.
+
+        Not a cap on pyiceberg's workers, though that would bound every
+        pyiceberg walk and not just this one: `max-workers` is read once, when
+        the first call in the process creates that executor, and never again
+        (`pyiceberg/utils/concurrent.py`). A library cannot order itself before
+        its host's first pyiceberg call, and a cap set from here would also
+        throttle the host's own pyiceberg work. Nor the check turned off,
+        which drops the guard against registering a file twice, every row of
+        it then served twice. Walking in turn cost no seal time where it was
+        measured: decoding in parallel bought none on an 8-CPU box
+        (docs/SPEC.md §4 has the figures).
+        """
+        candidates = set(paths)
+        referenced = [
+            data_file.file_path
+            for data_file in self._live_data_files(
+                transaction.table_metadata.current_snapshot()
+            )
+            if data_file.file_path in candidates
+        ]
+        if referenced:
+            msg = (
+                "Cannot add files that are already referenced by table, files: "
+                f"{', '.join(referenced)}"
+            )
+            raise ValueError(msg)
+
+        transaction.add_files(paths, check_duplicate_files=False)
 
     def _refuse_straddle(self, start: int | None) -> None:
         """Refuse a range that PARTIALLY overlaps what this table holds.
@@ -2206,7 +2303,7 @@ class LogTable:
         def swap() -> None:
             with self._table.transaction() as transaction:
                 transaction.delete(delete_filter=offset_in(start, end))
-                transaction.add_files(list(paths))
+                self._add_files(transaction, list(paths))
                 if properties:
                     transaction.set_properties(dict(properties))
 
