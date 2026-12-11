@@ -193,12 +193,12 @@ def test_compaction_aligns_files_a_released_widening_predates(
         assert log.scan().read_all().to_pylist() == expected, "after reopen"
 
 
-def test_scan_range_aligns_a_file_to_a_wider_declared_schema(tmp_path: Path) -> None:
+def test_read_slice_aligns_a_file_to_a_wider_declared_schema(tmp_path: Path) -> None:
     """Offline: a slice of a file that lacks declared nullable columns reads
     them as null in the declared types, including a struct with a required
     child and a list of structs, ready for one Parquet writer.
 
-    Falsify by reading only the columns each file has in `scan_range`: the
+    Falsify by reading only the columns each file has in `_read_offsets`: the
     absent columns raise `KeyError`. Falsify `_absent` by `pa.nulls`: the
     struct's required child is null and the Parquet writer refuses it.
     """
@@ -210,8 +210,13 @@ def test_scan_range_aligns_a_file_to_a_wider_declared_schema(tmp_path: Path) -> 
         declared = log._buffer.shape().table  # noqa: SLF001
         wider = pa.schema([*declared, pa.field("s", STRUCT), pa.field("n", NESTED)])
 
-        # One file per row, in plan order; compaction sorts the slice.
-        sliced = log._table.scan_range(2, 4, wider).sort_by("litelink_offset")  # noqa: SLF001
+        # Exercise the reader a merge uses with its already-listed file.
+        sliced = pa.concat_tables(
+            [
+                log._table.read_slice(data_file, 2, 4, wider)  # noqa: SLF001
+                for data_file in log._table.data_files()  # noqa: SLF001
+            ]
+        ).sort_by("litelink_offset")
 
     assert sliced.schema.equals(wider)
     assert sliced.to_pylist() == [

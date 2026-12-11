@@ -841,13 +841,6 @@ class Maintenance:
         them — or, if the run is no longer exactly what the table holds over
         its range, queue the outputs and commit nothing."""
         start, end = run[0].start, run[-1].end
-        # Checked between writing and committing, because those are the two
-        # halves a lapsed lease separates. A run outlasting the TTL lets
-        # another owner recover — removing the outputs this claimed — and the
-        # commit would then land anyway, leaving the table pointing at files
-        # that no longer exist while the sources it superseded drain away.
-        checkpoint(renew)
-
         # The commit is built on a fresh read, and the premise is re-read on
         # it. `_rewrite_run` read the table once, under the claim, and the
         # merge since may have outlasted `staging_snapshot_retention`. Built on
@@ -879,6 +872,14 @@ class Maintenance:
             self._enqueue(str(self._layout.absolute(r)) for r, _, _, _ in outputs)
 
             return
+
+        # Checked after the manifest walk, which can outlast the TTL, and
+        # before committing: a lapsed lease separates writing from committing.
+        # A run outlasting the TTL lets
+        # another owner recover — removing the outputs this claimed — and the
+        # commit would then land anyway, leaving the table pointing at files
+        # that no longer exist while the sources it superseded drain away.
+        checkpoint(renew)
 
         # Queued BEFORE the commit that supersedes them, not after. A crash in
         # between used to lose the only record of these paths — recovery clears
