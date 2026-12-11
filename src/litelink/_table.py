@@ -2460,25 +2460,21 @@ class LogTable:
         """Read a staging offset slice as `schema`, without Iceberg's Arrow
         projection.
 
-        PyIceberg 0.12 rebuilds lists/maps of structs without their null mask,
-        persisting null collections as empty ones on compaction (#238). I17's
-        parent validity must survive every nesting level. Plan against the
-        pinned snapshot, then restore native Parquet batches with the same
-        null-aware cast as the read edge. Retention removes whole files (§8),
-        so no row deletes need applying here. Offset filters still prune row
-        groups; the caller bounds the slice by an input row group's extent (§6).
+        This planning reader has no production caller. It plans against the
+        pinned snapshot, then reads native Parquet through the shared reader
+        used by `read_slice`; merges use `read_slice` with already-listed files
+        instead of planning again (§6).
 
-        `schema` is the log's declared table schema, which the caller reads
-        once per compaction: every slice of one merge must come back in one
-        schema, because the output file is written in the first slice's. The
-        declared types are the widths sealing writes, so the row-group byte
-        budget matches the native files; Iceberg's canonical large types would
-        widen strings and move compaction's row-group cuts. Logs are immutable (§9), but a 0.5
-        release's `add_column` could widen one in place, and its older files
-        lack the added (always nullable) columns. Each file is aligned to the
-        declared schema as reads align it: a column a file predates reads null
-        (§9). Columns match by name, since 0.5 only ever added columns, never
-        renamed or dropped them.
+        PyIceberg 0.12 rebuilds lists/maps of structs without their null mask.
+        The shared reader preserves parent validity (I17) with the read edge's
+        null-aware cast. Retention removes whole files (§8), so no row deletes
+        need applying here. Offset filters still prune row groups.
+
+        `schema` is the log's declared table schema. Its types are the widths
+        sealing writes. Logs are immutable (§9), but a 0.5 release's
+        `add_column` could widen one in place. Each file is aligned by name:
+        columns it predates read null, since 0.5 only added nullable columns,
+        never renamed or dropped them.
         """
         scan = self._table.scan(row_filter=offset_in(start, end))
         tables = [
@@ -2502,6 +2498,12 @@ class LogTable:
         (#243). The merge already holds its files as `DataFile`s, listed live
         under its claim, so planning adds no selection. Taking a `DataFile`
         rather than a path keeps this to files a table listed.
+
+        `schema` uses the declared column widths so the row-group byte budget
+        matches the native files; Iceberg's canonical large types would widen
+        strings and move compaction's row-group cuts. Every slice of one merge
+        must share that schema because the output file is written in the first
+        slice's schema.
         """
         return _read_offsets(data_file.path, start, end, schema)
 
