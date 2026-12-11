@@ -7,7 +7,7 @@ rather than restates it.
 This project follows [Semantic Versioning](https://semver.org/). Before 1.0 the
 minor version carries breaking changes.
 
-## 0.15.3 — Unreleased
+## 0.15.3 — 2026-12-11
 
 ### Fixed
 
@@ -66,6 +66,8 @@ minor version carries breaking changes.
   renews its claim by time after every input (`Renewal`, every 10 s), and builds
   its commit on the table re-read immediately before it, committing nothing if
   the live files over its range are no longer exactly its run (SPEC §4a, §6).
+  It renews again after that reload and manifest walk, before queueing sources
+  and swapping ([#246](https://github.com/nhobin219/litelink/pull/246)).
   One `compact()` over a synthetic staging table of 4,001 published seals (50
   rows, ~11.8 KB each, 27 columns, one merged manifest), same session on one
   8-vCPU ARM64 pod: 1,183.3 s with 4,001 `plan_files` calls before, 24.0 s with
