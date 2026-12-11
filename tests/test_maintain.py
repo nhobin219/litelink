@@ -1497,6 +1497,105 @@ def test_a_merge_aborts_when_its_run_changed_before_the_commit(
         assert not log._buffer.pending_outputs(), "the merge's claim is cleared"
 
 
+def test_a_merge_aborts_when_a_file_is_added_inside_its_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unclaimed addition after reading must survive the range swap (I8).
+
+    Falsify by checking only that the run is a subset of the live files:
+    all inputs remain, but the swap drops the added file and its rows.
+    """
+    with merge_due(tmp_path, 12) as log:
+        run = log._table.data_files()
+        added = tmp_path / "added.parquet"
+        native = pq.read_table(run[2].path, partitioning=None)
+        real = maintenance.Maintenance._commit_merge
+        written: list[list[tuple[str, int, int, int]]] = []
+        snapshots: list[tuple[str, tuple[int, int] | None]] = []
+
+        def commit_merge(
+            self: maintenance.Maintenance,
+            table: Any,
+            files: list[DataFile],
+            outputs: list[tuple[str, int, int, int]],
+            renew: Any,
+        ) -> None:
+            written.append(outputs)
+            with litelink.open(tmp_path, "s") as other:
+                # Deliberately bypass the claim, as the defensive guard covers.
+                other._maintenance._enqueue([str(added)])
+                pq.write_table(native, added)
+                other._table.register([str(added)])
+                snapshots.append(other._table.snapshot())
+
+            real(self, table, files, outputs, renew)
+
+        monkeypatch.setattr(maintenance.Maintenance, "_commit_merge", commit_merge)
+        log.compact()
+
+        log._table.reload()
+        assert log._table.snapshot() == snapshots[0], "the pass committed"
+        assert {f.path for f in log._table.data_files()} == {
+            *(f.path for f in run),
+            str(added),
+        }
+        assert added.exists()
+        assert offsets(log) == sorted(
+            [*range(1, 49), *native["litelink_offset"].to_pylist()]
+        )
+        (outputs,) = written
+        queued = set(log._buffer.queued_deletions())
+        assert outputs
+        assert all(rel in queued for rel, _, _, _ in outputs)
+        assert not any(log._maintenance._key(f.path) in queued for f in run)
+        assert not log._buffer.pending_outputs()
+
+
+def test_a_merge_checks_its_claim_after_the_commit_manifest_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lost claim after a slow listing refuses the commit (I2, SPEC §4a).
+
+    Falsify by moving the checkpoint before reload and data_files: the
+    listing loses the claim after the last check and the swap still commits.
+    """
+    with merge_due(tmp_path, 12) as log:
+        run = log._table.data_files()
+        real = maintenance.Maintenance._commit_merge
+
+        def commit_merge(
+            self: maintenance.Maintenance,
+            table: Any,
+            files: list[DataFile],
+            outputs: list[tuple[str, int, int, int]],
+            renew: Any,
+        ) -> None:
+            walked = []
+            listing = table.data_files
+
+            def data_files() -> list[DataFile]:
+                result = listing()
+                walked.append(True)
+                return result
+
+            def still_held() -> bool:
+                return not walked and renew()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(table, "data_files", data_files)
+                real(self, table, files, outputs, still_held)
+
+        monkeypatch.setattr(maintenance.Maintenance, "_commit_merge", commit_merge)
+        with pytest.raises(RuntimeError, match="lost the claim"):
+            log.compact()
+
+        log._table.reload()
+        assert log._table.data_files() == run
+        assert log._buffer.pending_outputs(), "recovery still owns the outputs"
+        queued = set(log._buffer.queued_deletions())
+        assert not any(log._maintenance._key(f.path) in queued for f in run)
+
+
 def test_the_coverage_walk_agrees_with_the_offsets_it_stands_for() -> None:
     """`_covered` is an optimisation of a set membership test; prove it is one.
 
