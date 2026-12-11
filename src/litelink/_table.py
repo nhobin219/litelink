@@ -2353,33 +2353,29 @@ class LogTable:
         renamed or dropped them.
         """
         scan = self._table.scan(row_filter=offset_in(start, end))
-        tables = []
-        for task in scan.plan_files():
-            native = pq.read_table(
-                task.file.file_path,
-                # These are individual files in an unpartitioned log. A
-                # caller's `key=value` ancestor is not a Hive partition.
-                partitioning=None,
-                filters=[
-                    ("litelink_offset", ">=", start),
-                    ("litelink_offset", "<", end),
-                ],
-            )
-            # Parquet retains nested types and required children; the cast
-            # restores declared types and nullability around null parents.
-            aligned = pa.Table.from_arrays(
-                [
-                    native.column(field.name)
-                    if field.name in native.column_names
-                    else _absent(field.type, native.num_rows)
-                    for field in schema
-                ],
-                names=schema.names,
-            )
-            restored = _cast_to(aligned.to_reader(), schema).read_all()
-            tables.append(pa.Table.from_arrays(restored.columns, schema=schema))
+        tables = [
+            _read_offsets(task.file.file_path, start, end, schema)
+            for task in scan.plan_files()
+        ]
 
         return pa.concat_tables(tables) if tables else schema.empty_table()
+
+    def read_slice(
+        self, data_file: DataFile, start: int, end: int, schema: pa.Schema
+    ) -> pa.Table:
+        """Read `[start, end)` of one data file this table listed, as `schema`,
+        restored as `scan_range` restores each file it plans.
+
+        What a merge reads its run with (§6), rather than `scan_range`. A scan
+        plans the table to find its files, and planning reads the snapshot's
+        manifest list and every entry of its manifest: once per input, a merge
+        of N files decodes N × N entries, and reads them from a snapshot that
+        `staging_snapshot_retention` expires and drains while a long pass runs
+        (#243). The merge already holds its files as `DataFile`s, listed live
+        under its claim, so planning adds no selection. Taking a `DataFile`
+        rather than a path keeps this to files a table listed.
+        """
+        return _read_offsets(data_file.path, start, end, schema)
 
     def ensure_metadata_properties(self) -> None:
         """Apply the metadata-retention properties to a table that predates them."""
@@ -2400,6 +2396,32 @@ class LogTable:
     def _set_properties(self, properties: dict[str, str]) -> None:
         with self._table.transaction() as transaction:
             transaction.set_properties(properties)
+
+
+def _read_offsets(path: str, start: int, end: int, schema: pa.Schema) -> pa.Table:
+    """`[start, end)` of the Parquet file at `path`, aligned and cast to `schema`
+    (`LogTable.scan_range`, `LogTable.read_slice`)."""
+    native = pq.read_table(
+        path,
+        # These are individual files in an unpartitioned log. A caller's
+        # `key=value` ancestor is not a Hive partition.
+        partitioning=None,
+        filters=[("litelink_offset", ">=", start), ("litelink_offset", "<", end)],
+    )
+    # Parquet retains nested types and required children; the cast restores
+    # declared types and nullability around null parents.
+    aligned = pa.Table.from_arrays(
+        [
+            native.column(field.name)
+            if field.name in native.column_names
+            else _absent(field.type, native.num_rows)
+            for field in schema
+        ],
+        names=schema.names,
+    )
+    restored = _cast_to(aligned.to_reader(), schema).read_all()
+
+    return pa.Table.from_arrays(restored.columns, schema=schema)
 
 
 class HintedTable(LogTable):

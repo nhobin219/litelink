@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from contextlib import AbstractContextManager
 
     from litelink._backend import BackendErrors, Cursor
@@ -54,12 +54,18 @@ if TYPE_CHECKING:
 # compaction over a large table is seconds — and short enough that a killed
 # process does not strand its work for long.
 DEFAULT_TTL_MS = 30_000
+# How often a pass that renews by time (`Renewal`) renews: a third of the TTL, so
+# a step may take twice this after a renewal and the claim still holds.
+RENEW_EVERY_S = DEFAULT_TTL_MS / 3 / 1000
 
 # Above every offset the log will ever assign. What an operation claims when it
 # is not an operation on an interval at all — retiring the log, a bulk load —
 # so that it excludes every pass rather than
 # commuting with one it has nothing in common with.
 EVERYTHING = 1 << 62
+
+# What a pass raises when a renewal finds its claim taken (`checkpoint`, `Renewal`).
+LOST = "lost the claim on this range mid-pass"
 
 
 def new_owner() -> str:
@@ -239,6 +245,51 @@ class Claim:
             )
 
         self.row_id = None
+
+
+class Renewal:
+    """Renew a claim by elapsed time rather than by units of work.
+
+    A pass that renews per unit of work keeps its claim only while each unit is
+    shorter than the TTL, and the units are sized for something else: a merge's
+    row group is 64 MiB of Arrow, and gathering one from thousands of small
+    inputs takes longer than the TTL many times over (#243). Any `open` then
+    recovers the lapsed range from under the merge. Calling this after every
+    step instead renews as soon as `every` has passed, whatever the steps are.
+
+    A renewal is one SQLite write, so asking at every step and renewing at most
+    once per `every` keeps a pass of thousands of quick steps from writing the
+    buffer thousands of times. `every` must leave room under the TTL for the
+    longest single step, which is why callers use a third of it.
+
+    The first call renews whatever the clock says: this cannot know how long
+    ago the claim was taken or last renewed, and the caller's premise re-read
+    between the two can be a manifest walk.
+
+    `clock` is injected so a test drives it; callers pass `time.monotonic`, so a
+    wall-clock step does not postpone a renewal. A failed renewal raises, as
+    `checkpoint` does: a claim ends by being taken (`renew`), and another owner
+    may already be redoing the work.
+    """
+
+    def __init__(
+        self, renew: Callable[[], bool], every: float, clock: Callable[[], float]
+    ) -> None:
+        self._renew = renew
+        self._every = every
+        self._clock = clock
+        self._last: float | None = None
+
+    def __call__(self) -> None:
+        """Renew if `every` has passed since the last renewal; raise if lost."""
+        now = self._clock()
+        if self._last is not None and now - self._last < self._every:
+            return
+
+        if not self._renew():
+            raise RuntimeError(LOST)
+
+        self._last = now
 
 
 def _now_ms() -> int:
