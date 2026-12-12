@@ -911,7 +911,11 @@ and `evict_below` run the same check on each attempt instead (the live files ove
 by path, must be the ones the first attempt saw) and raise the same exception. A seal appends
 above the span and a merge rewrites inside it, so the races a delete ordinarily loses leave
 its range as it was. The claims keep other passes off the range, so the check fires only once
-one lapsed.
+one lapsed. It costs one walk per attempt, taken on the first attempt too, since the set it
+compares against is what that attempt saw: an uncontended `evict_below` measured 292 ms
+without it and 357–364 ms with it at 2,001 files, 1,118 against 1,369 ms at 8,001. Reading
+the first attempt's snapshot only on a retry would save that, and fail as #243 did once
+expiry removed the snapshot.
 
 `_commit` makes 40 attempts with jittered backoff doubling from 20 ms and capped at 800 ms,
 about the 40 commits and ~14 s of expected waiting its eight attempts around pyiceberg's five

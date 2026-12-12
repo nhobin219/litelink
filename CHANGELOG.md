@@ -93,7 +93,11 @@ minor version carries breaking changes.
   session), a maintainer cycling swap, eviction, property commit and expiry exhausted
   8 attempts on 5–6 swaps and evictions in 20 s and 40 on none; at a seal every 100 ms
   or slower, 8 never ran out. The check costs `replace_range` and `evict_below` one
-  walk of the current snapshot per attempt, one manifest at a time.
+  walk of the current snapshot per attempt, one manifest at a time, in the maintenance
+  and publish roles only: measured in one session on a one-column table, an
+  uncontended `evict_below` took 292 ms without it and 357–364 ms with it at 2,001
+  files, and 1,118–1,128 ms against 1,369–1,372 ms at 8,001; `replace_range` 632–634
+  against 771–773 ms and 996–1,010 against 1,226–1,255 ms.
 
   pyiceberg reads the property from the table, so 0.15.1 and 0.15.2 writers obey it
   once a 0.15.3 writer has added it, and keep it. Measured: their register race then
