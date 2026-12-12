@@ -924,9 +924,9 @@ a maintainer cycling swap, eviction, property commit and expiry landed every com
 pyiceberg retrying, exhausted eight attempts on 5–6 swaps and evictions in 20 s without it,
 and exhausted none with forty. At a seal every 100 ms or slower, eight never ran out either.
 
-**A writer of 0.15.2 or earlier obeys the property too**, since pyiceberg reads it from the
+**A writer of 0.15.3 or earlier obeys the property too**, since pyiceberg reads it from the
 table, and keeps it, since `ensure_metadata_properties` adds only what it knows. Measured on
-0.15.1 and 0.15.2: their `_commit` re-runs `register`'s checks, so their register race lands one
+0.15.1, 0.15.2 and 0.15.3: their `_commit` re-runs `register`'s checks, so their register race lands one
 file where it landed both. Their deletes have no per-attempt check, so a swap or eviction that
 lost to a change in its range replays where pyiceberg's retry raised: evicted rows kept in
 staging, or a merged file removed that nothing queues. Both need a lapsed claim, and neither

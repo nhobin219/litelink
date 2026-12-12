@@ -173,7 +173,7 @@ METADATA_PROPERTIES = {
     # `CommitFailedException`. So it binds every pyiceberg 0.12 writer of the
     # table once a writer of this version has added it, older litelink writers
     # included (`ensure_metadata_properties`), and they keep it, adding only
-    # properties they know. Measured on 0.15.1 and 0.15.2: their `_commit`
+    # properties they know. Measured on 0.15.1 to 0.15.3: their `_commit`
     # re-runs `register`'s checks, so their register race lands one file where
     # it landed both, but their deletes have no per-attempt check, so a swap or
     # eviction that lost to a change in its range replays rather than raising.

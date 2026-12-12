@@ -57,7 +57,7 @@ def covering(root: Path, offset: int, names: list[str]) -> list[str]:
 
 
 def strip(table: LogTable) -> None:
-    """Leave `table` as 0.15.2 and earlier wrote it: no retry property."""
+    """Leave `table` as 0.15.3 and earlier wrote it: no retry property."""
 
     def remove() -> None:
         with table._table.transaction() as transaction:  # noqa: SLF001
@@ -302,7 +302,7 @@ def test_a_publish_adds_the_retry_property_to_the_published_table(
 def test_an_open_by_a_version_without_the_property_keeps_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """0.15.2 and earlier add the properties they know and remove none, and
+    """0.15.3 and earlier add the properties they know and remove none, and
     pyiceberg reads the retry count from the table, so an older writer on a
     table this version opened keeps it, and its register race is retried by
     its own `_commit`, which re-runs the coverage check.
