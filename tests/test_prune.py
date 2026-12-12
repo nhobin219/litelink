@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import duckdb
 import pyarrow as pa
@@ -589,10 +589,10 @@ def test_eviction_widens_the_published_row_before_it_commits(
     seen: list[tuple[int, int | None]] = []
     original = LogTable.evict_below
 
-    def checked(table: LogTable, boundary: int) -> None:
+    def checked(table: LogTable, boundary: int, **kwargs: Any) -> None:
         stored = PublishedTier(log._buffer).load()  # noqa: SLF001
         seen.append((boundary, None if stored is None else stored.offsets[1]))
-        original(table, boundary)
+        original(table, boundary, **kwargs)
 
     log = published_log(tmp_path, bucket, s3)
     with log:

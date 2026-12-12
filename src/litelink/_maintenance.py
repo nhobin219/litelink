@@ -843,21 +843,27 @@ class Maintenance:
         start, end = run[0].start, run[-1].end
         # The commit is built on a fresh read, and the premise is re-read on
         # it. `_rewrite_run` read the table once, under the claim, and the
-        # merge since may have outlasted `staging_snapshot_retention`. Built on
-        # that snapshot, the swap loses its first attempt to any seal, and
-        # pyiceberg's retry validates from the snapshot it started on — which
-        # expiry has removed: `Cannot find starting snapshot`, raised as a
-        # validation error `_commit` does not retry (#243).
+        # merge since may have outlasted `staging_snapshot_retention`, so
+        # expiry may have removed that snapshot. Built on it, the swap loses
+        # its first attempt to any seal, and a retry that validates from the
+        # snapshot its first attempt was built on then fails: `Cannot find
+        # starting snapshot`, a validation error `_commit` does not retry
+        # (#243). pyiceberg's retry validates that way, and it is off
+        # (`commit.retry.num-retries`, `METADATA_PROPERTIES`);
+        # `replace_range`'s per-attempt check holds paths, not a snapshot, so
+        # expiry cannot fail it.
         #
-        # The reload narrows pyiceberg's own validation to the milliseconds
-        # before the commit, so the check here is what replaces it over the
-        # pass: the live files over `[start, end)` must still be exactly the
-        # run. Anything else — a file evicted, merged or added in the range —
-        # and the swap would commit rows another operation removed, or drop
-        # rows it added (I8; SPEC §4a). The claim keeps every other pass
-        # off this range, so this finds a change only if something wrote
-        # without one; it is checked anyway, because the cost of trusting that
-        # wrongly is rows put back that eviction removed.
+        # The check here covers the pass: the live files over `[start, end)`
+        # must still be exactly the run. `replace_range` is given the run as its
+        # `expected` and checks the same thing again on every attempt, so the
+        # moments between this read and the commit are covered too; this one
+        # decides the ordinary outcome because it queues the outputs and logs,
+        # where that one raises. Anything else — a file evicted, merged or added
+        # in the range — and the swap would commit rows another operation
+        # removed, or drop rows it added (I8; SPEC §4a). The claim keeps every
+        # other pass off this range, so this finds a change only if something
+        # wrote without one; it is checked anyway, because the cost of trusting
+        # that wrongly is rows put back that eviction removed.
         table.reload()
         held = {f.path for f in table.data_files() if f.start < end and f.end > start}
         if held != {f.path for f in run}:
@@ -892,7 +898,10 @@ class Maintenance:
         # this commit is still reading them (I6).
         self._enqueue(f.path for f in run)
         table.replace_range(
-            start, end, [str(self._layout.absolute(r)) for r, _, _, _ in outputs]
+            start,
+            end,
+            [str(self._layout.absolute(r)) for r, _, _, _ in outputs],
+            expected=[f.path for f in run],
         )
         # Re-dated to the commit, for the reason `restamp_deletions` gives: a
         # merge that failed between the queueing and this line and was retried
@@ -1145,7 +1154,11 @@ class Maintenance:
             )
 
             self._enqueue(dropped)
-            self._table.evict_below(boundary)
+            # Checked against `dropped`, the decision, not against whatever the
+            # first attempt finds: a seal on another thread of this handle
+            # reloads `_table` in between, and a change under a lapsed claim
+            # would then be committed over (`LogTable._range_unchanged`).
+            self._table.evict_below(boundary, expected=dropped)
             # Re-dated to the commit, like every other supersession: the paths
             # were queued before it, and the grace is about readers holding
             # them, which starts when the commit lands.
@@ -1228,7 +1241,7 @@ class Maintenance:
                 ),
             )
             self._enqueue(leaving)
-            self._table.evict_below(floor)
+            self._table.evict_below(floor, expected=leaving)
             keys = [self._key(p) for p in leaving]
             self._buffer.restamp_deletions(keys, int(datetime.now(UTC).timestamp()))
             # A merged file owed its swap is gone with the rest; the swap would
@@ -1242,7 +1255,7 @@ class Maintenance:
         if published is not None and doomed:
             checkpoint(renew)
             self._enqueue(doomed)
-            published.evict_below(floor)
+            published.evict_below(floor, expected=doomed)
             self._buffer.restamp_deletions(
                 (self._key(p) for p in doomed), int(datetime.now(UTC).timestamp())
             )

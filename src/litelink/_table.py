@@ -33,6 +33,7 @@ from pyiceberg.conversions import from_bytes
 from pyiceberg.exceptions import (
     CommitFailedException,
     NoSuchTableError,
+    ValidationException,
 )
 from pyiceberg.io import load_file_io
 from pyiceberg.io.pyarrow import PyArrowFile, PyArrowFileIO, schema_to_pyarrow
@@ -77,11 +78,28 @@ if TYPE_CHECKING:
 # five immediate attempts were exhausted in a 45 s run. The cost of an extra
 # attempt is one reload; the cost of exhausting them is a pass that did its
 # whole rewrite and threw the result away.
-_COMMIT_ATTEMPTS = 8
+#
+# Forty, not eight, because this loop is the only retry (pyiceberg's is off,
+# `commit.retry.num-retries` in `METADATA_PROPERTIES`). Forty is the number of
+# commits eight of these would make around pyiceberg's five, with about 14 s of
+# expected waiting, where eight alone wait about 1.3 s. Measured in one
+# session, a maintainer cycling swap, eviction, property commit and expiry
+# beside a sealer committing back to back (~8 commits a second): with pyiceberg
+# retrying inside eight attempts here, every maintenance commit landed after
+# ~35 lost races; with it off and eight here, 5-6 swaps and evictions in 20 s
+# exhausted them; with forty, none did. At a seal every 100 ms or slower, eight
+# never run out either. The whole loop can outlast a claim's 30 s TTL, since it
+# does not renew one; SPEC §4a gives the worst case and what still holds.
+_COMMIT_ATTEMPTS = 40
 # The first backoff ceiling, doubling per attempt. Small enough that an
 # uncontended retry is imperceptible, and by the last attempt wide enough that
 # several committers land on different milliseconds.
 _COMMIT_BACKOFF_MS = 20
+# And the ceiling stops doubling here, pyiceberg's longest wait in its four
+# retries, so forty attempts wait about as long as eight around pyiceberg's
+# five would (13.8 s expected, 27.7 s at most: 20 + 40 + ... + 640 ms, then
+# 33 waits of up to 800) rather than 20 ms x 2**39.
+_COMMIT_BACKOFF_CAP_MS = 800
 
 # Iceberg keeps every metadata.json ever written unless told otherwise, which on
 # a stream that seals every few minutes is a file per seal, forever. The first
@@ -137,6 +155,40 @@ METADATA_PROPERTIES = {
     # rewrites it, and a seal still decodes it in full for the span and the
     # rollup: 339 MiB at 7,400 files in that state.
     "commit.manifest.target-size-bytes": "1048576",
+    # pyiceberg's own retry off, so `LogTable._commit` owns every retry (#247).
+    # pyiceberg 0.12 retries a commit that lost the pointer's compare-and-swap
+    # up to four times by default (`Transaction.commit_transaction`), whenever
+    # the transaction has a snapshot producer: every `register`,
+    # `replace_range` and `evict_below`. It rebuilds the snapshot onto the new
+    # head without calling back into litelink, so none of `register`'s checks
+    # (coverage, straddle, duplicate file) runs again. Two owners registering
+    # different files for one range then both land, and the range is served
+    # twice: §4's files cover non-overlapping ranges, and nothing repairs two
+    # that overlap. `_commit`'s retry reloads and re-runs the whole operation,
+    # checks included, which is what makes a lost race harmless.
+    #
+    # Not a smaller number: any pyiceberg retry of an append skips the checks.
+    # The deletes lose the validation pyiceberg's retry runs, and
+    # `LogTable._range_unchanged` runs it on each attempt instead.
+    #
+    # Read from the table on each commit (`self._table.metadata.properties`),
+    # never from this dict, and 0 makes the loop one attempt that raises
+    # `CommitFailedException`. So it binds every pyiceberg 0.12 writer of the
+    # table once a writer of this version has added it, older litelink writers
+    # included (`ensure_metadata_properties`), and they keep it, adding only
+    # properties they know. Measured on 0.15.1 to 0.15.3: their `_commit`
+    # re-runs `register`'s checks, so their register race lands one file where
+    # pyiceberg's retry lands both, but their deletes have no per-attempt
+    # check, so a swap or eviction that lost to a change in its range replays
+    # rather than raising. That needs a lapsed claim, and serves no row twice,
+    # but costs one of three things: evicted rows kept in staging; a merged
+    # file removed that nothing queues; or, for a swap replaying over a merged
+    # file that partly overlaps its range, that file rewritten copy-on-write at
+    # a path no SQLite row named first (I2) and the overlapping merge removed
+    # unqueued. A rollback to 0.15.3 leaves the property on every table, so
+    # those writers then go without delete validation until it is removed by
+    # hand (SPEC §4a says why one release, not two).
+    "commit.retry.num-retries": "0",
 }
 
 
@@ -1928,9 +1980,13 @@ class LogTable:
     # -- commits ------------------------------------------------------------
     #
     # Iceberg commits are optimistic: the commit asserts the branch has not
-    # moved, and pyiceberg raises rather than retrying. §11 already says what
-    # should happen instead — "the loser refreshes and retries" — so that lives
-    # here rather than in each caller.
+    # moved. pyiceberg 0.12 would retry a lost append or delete itself, onto
+    # the new head and without re-running any check of ours, so every table
+    # sets `commit.retry.num-retries` to 0 (`METADATA_PROPERTIES`) and pyiceberg
+    # raises instead. §11 already says what should happen then — "the loser
+    # refreshes and retries" — so that lives here rather than in each caller,
+    # and each attempt re-runs the operation, and with it its checks, on the
+    # reloaded table.
     #
     # This is what makes a second process possible. A manager process running
     # maintenance beside a capturing writer loses the race whenever a seal
@@ -1962,7 +2018,8 @@ class LogTable:
                 # them committing to one Iceberg branch. Range-disjointness
                 # makes their DATA independent; it does nothing about the
                 # single branch pointer they both swap.
-                time.sleep(random.uniform(0, _COMMIT_BACKOFF_MS * (2**attempt)) / 1000)
+                ceiling = min(_COMMIT_BACKOFF_MS * 2**attempt, _COMMIT_BACKOFF_CAP_MS)
+                time.sleep(random.uniform(0, ceiling) / 1000)
                 self.reload()
                 # Refreshed, so check it is still the same table. The catalog
                 # row is keyed by table id, not by identity, so if it names
@@ -2122,6 +2179,11 @@ class LogTable:
         between them: the loser's retry now sees the winner's file covering its
         range and does nothing. Both orderings are safe — a writer that reloads
         after the winner never attempts at all.
+
+        That holds only while pyiceberg leaves the retry to `_commit`, which
+        `commit.retry.num-retries = 0` in `METADATA_PROPERTIES` makes it do:
+        pyiceberg's own retry rebuilds the append onto the new head without
+        calling back here, so the loser's file lands beside the winner's.
 
         Takes a `list`, deliberately, not a `Sequence`: a `str` satisfies
         `Sequence[str]`, so a single path passed unwrapped type-checks and then
@@ -2287,9 +2349,15 @@ class LogTable:
         end: int,
         paths: Sequence[str],
         properties: Mapping[str, str] | None = None,
+        *,
+        expected: Collection[str] | None = None,
     ) -> None:
         """Swap `[start, end)` for already-written files, in one snapshot (§6),
         setting `properties` in the same commit.
+
+        `expected` is the caller's own list of the files it decided to replace,
+        by path; the commit raises `ValidationException` and lands nothing once
+        the files over the range are any others (`_range_unchanged`).
 
         `overwrite()` would do this in a single call, but it writes the output
         itself — putting a path on disk this process only learns about
@@ -2300,7 +2368,10 @@ class LogTable:
         next commit still needs.
         """
 
+        unchanged = self._range_unchanged(start, end, expected)
+
         def swap() -> None:
+            unchanged()
             with self._table.transaction() as transaction:
                 transaction.delete(delete_filter=offset_in(start, end))
                 self._add_files(transaction, list(paths))
@@ -2309,9 +2380,100 @@ class LogTable:
 
         self._commit(swap)
 
-    def evict_below(self, end: int) -> None:
-        """Drop every file below `end` from the current snapshot (§8)."""
-        self._commit(lambda: self._table.delete(delete_filter=offset_below(end)))
+    def evict_below(self, end: int, *, expected: Collection[str] | None = None) -> None:
+        """Drop every file below `end` from the current snapshot (§8).
+
+        `expected` is the caller's list of the files it decided to drop, as
+        for `replace_range`."""
+        unchanged = self._range_unchanged(None, end, expected)
+
+        def evict() -> None:
+            unchanged()
+            self._table.delete(delete_filter=offset_below(end))
+
+        self._commit(evict)
+
+    def _range_unchanged(
+        self, start: int | None, end: int, expected: Collection[str] | None
+    ) -> Callable[[], None]:
+        """A check for each attempt of a commit that deletes over
+        `[start, end)` (`start` None: everything below `end`), raising
+        `ValidationException` once the live files there are not the ones the
+        commit was decided on: `expected` when the caller passes it, or else
+        the ones the first attempt sees.
+
+        It stands in for the validation pyiceberg's own retry runs, which is
+        off with that retry (`commit.retry.num-retries`, #247). At the default
+        serializable isolation pyiceberg checks that no file in the delete's
+        range was added or removed since the snapshot its first attempt was
+        built on. `_commit`'s retry re-runs the delete by its filter on the
+        reloaded table, so without this it removes whatever is in the range
+        by then: a merged output that landed in it, which is in nobody's
+        deletion queue, or, for a swap, a range eviction has already emptied,
+        which the swap then refills with the rows eviction removed (I8). The
+        claims keep every other pass off the range, so this finds a change only
+        if one lapsed; the cost of trusting that wrongly is rows put back.
+
+        `expected` moves the baseline back to the caller's decision. A baseline
+        taken at the first attempt is a statement about whatever the table held
+        when that attempt ran, and `_table` can be reloaded between the
+        decision and the commit (a seal on another thread of the same handle
+        commits through this `LogTable` and reloads it, RUNTIME.md), so a
+        change that landed in that window would be in the baseline and the
+        first attempt would commit over it. Passing it costs nothing, since
+        every caller already holds the list: it is what the caller queues for
+        deletion, or, for a retired log's truncate, what it removes. Each
+        attempt runs the check under `_lock`, on the `_table` the commit is
+        built from, and the commit's compare-and-swap requires the branch to
+        still be at that snapshot, so a commit that lands removed exactly the
+        files checked.
+
+        Set and compared as paths, which are unique per attempt, so a file
+        merged away and another merged in over the same offsets still differ.
+        A seal appends above the span and compaction rewrites inside it, so
+        the ordinary races a delete loses (a seal, a disjoint merge, a property
+        commit) leave its range as it was and the retry goes ahead. The set
+        is held, not the snapshot, so an expiry between attempts does not
+        fail the check, as it fails pyiceberg's (`Cannot find starting
+        snapshot`, #243).
+
+        Raises the exception pyiceberg's validation raises, so a caller handles
+        one outcome for a range that changed: `_commit` does not retry it, and
+        nothing landed. Costs one walk of the current snapshot per attempt,
+        one manifest at a time (SPEC §4a gives the bound).
+        """
+        baseline: set[str] | None = None if expected is None else set(expected)
+
+        def check() -> None:
+            nonlocal baseline
+            held = self._paths_overlapping(start, end)
+            if baseline is None:
+                baseline = held
+
+                return
+
+            if held != baseline:
+                span = f"[{start}, {end})" if start is not None else f"below {end}"
+                msg = (
+                    f"the files {span} changed since this commit was decided: "
+                    f"{sorted(held ^ baseline)}; nothing was committed"
+                )
+                raise ValidationException(msg)
+
+        return check
+
+    def _paths_overlapping(self, start: int | None, end: int) -> set[str]:
+        """The live files of the loaded snapshot holding an offset in
+        `[start, end)`, by path. Called under `_lock`, inside `_commit`."""
+        field = self._table.schema().find_field("litelink_offset")
+        held = set()
+        for data_file in self._live_data_files(self._table.current_snapshot()):
+            low = from_bytes(field.field_type, data_file.lower_bounds[field.field_id])
+            high = from_bytes(field.field_type, data_file.upper_bounds[field.field_id])
+            if low < end and (start is None or high >= start):
+                held.add(self._name(data_file.file_path))
+
+        return held
 
     def expire_snapshots_older_than(self, cutoff: datetime) -> None:
         """Expire snapshot METADATA. Does not delete any file — see §6.
