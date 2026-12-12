@@ -157,9 +157,10 @@ def truncate(
                     floor = data_file.start
                     moved = True
 
-        if any(f.end <= floor for f in files):
+        doomed = [f.path for f in files if f.end <= floor]
+        if doomed:
             unmoved()
-            table.evict_below(floor)
+            table.evict_below(floor, expected=doomed)
 
         boundary = f"{layout.published_table_location(published).rstrip('/')}/"
         _clean(table, boundary, unmoved)

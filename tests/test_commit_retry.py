@@ -17,9 +17,12 @@ from pyiceberg.table import Transaction
 import litelink
 from litelink._handle import LogConfig
 from litelink._layout import Layout
+from litelink._maintenance import Maintenance
 from litelink._table import METADATA_PROPERTIES, LogTable
 from tests.test_log import open_log, rows
 from tests.test_maintain import merge_due, offsets, seal_files
+from tests.test_swap import PASSES, published_files, sized_log
+from tests.test_swap import seal as seal_rows
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -209,7 +212,7 @@ def test_a_swap_retried_after_an_eviction_of_its_range_commits_nothing(
 ) -> None:
     """A swap of `[1, 3)` loses the CAS to an eviction below 2, as it can once
     a claim lapses. The retry finds the range's files changed and raises, as
-    pyiceberg's own validated retry did, and the evicted row stays evicted
+    pyiceberg's own validated retry does, and the evicted row stays evicted
     (I8).
 
     Falsify by deleting the `unchanged()` call in `replace_range`: the retry
@@ -237,7 +240,7 @@ def test_an_eviction_retried_after_a_merge_in_its_range_commits_nothing(
 ) -> None:
     """An eviction below 3 loses the CAS to a swap that replaced `[1, 2)`
     with another file, as it can once a claim lapses. The retry finds the
-    range's files changed and raises, as pyiceberg's own validated retry did,
+    range's files changed and raises, as pyiceberg's own validated retry does,
     and the merged file stays in the table rather than leaving it unqueued.
 
     Falsify by deleting the `unchanged()` call in `evict_below`: the retry
@@ -326,9 +329,9 @@ def test_an_open_by_a_version_without_the_property_keeps_it(
 def test_commit_retries_forty_times_with_a_capped_backoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`_commit` is the only retry, so it makes the 40 attempts pyiceberg's
-    five inside each of its eight used to, waiting at most 800 ms between
-    two, and then raises.
+    """`_commit` is the only retry, so it makes the 40 attempts eight of its
+    own around pyiceberg's five would, waiting at most 800 ms between two,
+    and then raises.
 
     Falsify by setting `_COMMIT_ATTEMPTS` back to 8 (eight attempts), or by
     removing the cap from the backoff (the last waits run to minutes).
@@ -354,3 +357,139 @@ def test_commit_retries_forty_times_with_a_capped_backoff(
     assert len(waits) == 39, "a wait between every two attempts"
     assert max(waits) <= 0.8
     assert max(waits[10:]) > 0.1, "the backoff still grows to the cap"
+
+
+def test_a_swap_decided_before_an_eviction_of_its_range_commits_nothing(
+    tmp_path: Path,
+) -> None:
+    """A swap decides to replace `[1, 3)`, an eviction below 2 lands under a
+    lapsed claim, and the swapping handle's table is reloaded before the swap
+    commits, as a seal on another thread of the handle reloads it. The first
+    attempt already sees the eviction, so only the caller's own list shows
+    the range changed: the swap raises and the evicted row stays evicted (I8).
+
+    Falsify by ignoring `expected` in `LogTable._range_unchanged`: the first
+    attempt takes the evicted range as its baseline and the swap refills
+    offset 1.
+    """
+    root = tmp_path / "log"
+    with litelink.new(root, "s", schema=SMALL) as log:
+        seal(log, 3)
+
+    (merged,) = covering(tmp_path, 1, ["merged"])
+    swapping, evicting = two_tables(root)
+    decided = [f.path for f in swapping.data_files() if f.start < 3]
+    evicting.evict_below(2)
+    swapping.reload()
+
+    with pytest.raises(ValidationException, match="changed"):
+        swapping.replace_range(1, 3, [merged], expected=decided)
+
+    reader = LogTable.load(Layout(root, "s"), readonly=True)
+    assert [(f.start, f.end) for f in reader.data_files()] == [(2, 3), (3, 4)]
+
+
+def test_an_eviction_decided_before_a_merge_in_its_range_commits_nothing(
+    tmp_path: Path,
+) -> None:
+    """An eviction decides to drop the files below 3, a swap replaces `[1, 2)`
+    under a lapsed claim, and the evicting handle's table is reloaded before
+    the eviction commits. The eviction raises on the caller's list, and the
+    merged file, which no deletion queue names, stays in the table.
+
+    Falsify by ignoring `expected` in `LogTable._range_unchanged`: the
+    eviction removes the merged file unqueued (I2).
+    """
+    root = tmp_path / "log"
+    with litelink.new(root, "s", schema=SMALL) as log:
+        seal(log, 3)
+
+    (merged,) = covering(tmp_path, 1, ["merged"])
+    evicting, swapping = two_tables(root)
+    decided = [f.path for f in evicting.data_files() if f.end <= 3]
+    swapping.replace_range(1, 2, [merged])
+    evicting.reload()
+
+    with pytest.raises(ValidationException, match="changed"):
+        evicting.evict_below(3, expected=decided)
+
+    reader = LogTable.load(Layout(root, "s"), readonly=True)
+    assert merged in {f.path for f in reader.data_files()}
+
+
+def test_eviction_checks_the_files_it_decided_to_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Eviction decides what to drop, queues it, and commits. Between the
+    queueing and the commit, a swap under a lapsed claim replaces the first
+    file it dropped, and the handle's table is reloaded. The eviction raises
+    rather than removing the merged file, which nothing queued.
+
+    Falsify by removing `expected=dropped` from `Maintenance.evict`'s
+    call to `evict_below`: the eviction commits and the merged file leaves
+    the table named by no deletion queue.
+    """
+    config = LogConfig(
+        target_compact_size=1, staging_retention=timedelta(microseconds=1)
+    )
+    with open_log(tmp_path, config) as log:
+        seal_files(log, 3)
+        log.publish(flush=True)
+        first = log._table.data_files()[0]  # noqa: SLF001
+        merged = str(tmp_path / "merged.parquet")
+        shutil.copy(first.path, merged)
+        enqueue = Maintenance._enqueue  # noqa: SLF001
+        raced: list[bool] = []
+
+        def racing(maintenance: Maintenance, paths: Any) -> None:
+            enqueue(maintenance, paths)
+            if not raced:
+                raced.append(True)
+                other = LogTable.load(Layout(tmp_path, "s"), readonly=False)
+                other.replace_range(first.start, first.end, [merged])
+                log._table.reload()  # noqa: SLF001
+
+        monkeypatch.setattr(Maintenance, "_enqueue", racing)
+        with pytest.raises(ValidationException, match="changed"):
+            log.evict("staging")
+
+        assert raced, "the race ran"
+        log._table.reload()  # noqa: SLF001
+        assert merged in {f.path for f in log._table.data_files()}  # noqa: SLF001
+
+
+def test_a_published_swap_checks_the_files_it_decided_to_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finished merged file is swapped into the published table for the
+    early copies it decided to replace. Just before the commit, an eviction
+    removes the first of them under a lapsed claim and reloads the published
+    table. The swap raises rather than refilling the evicted rows (I8).
+
+    Falsify by removing `expected=superseded` from `_swap_merged`'s call to
+    `replace_range`: the swap commits over the eviction, and the merged file
+    lands in the published table.
+    """
+    real = LogTable.replace_range
+    raced: list[str] = []
+
+    def racing(
+        table: LogTable, start: int, end: int, *args: Any, **kwargs: Any
+    ) -> None:
+        if table._is_published and not raced:  # noqa: SLF001
+            (uri,) = args[0]
+            raced.append(uri)
+            inside = [f for f in table.data_files() if f.start >= start]
+            table.evict_below(min(f.end for f in inside))
+
+        real(table, start, end, *args, **kwargs)
+
+    with sized_log(tmp_path) as log:
+        monkeypatch.setattr(LogTable, "replace_range", racing)
+        with pytest.raises(ValidationException, match="changed"):  # noqa: PT012
+            for index in range(1, PASSES):
+                seal_rows(log, index)
+                log.advance(flush=True)
+
+        assert raced, "a finished file was swapped"
+        assert raced[0] not in {f.path for f in published_files(log)}
