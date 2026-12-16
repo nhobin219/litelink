@@ -7,6 +7,57 @@ rather than restates it.
 This project follows [Semantic Versioning](https://semver.org/). Before 1.0 the
 minor version carries breaking changes.
 
+## 0.15.4 — Unreleased
+
+### Fixed
+
+- Two owners registering different files for one offset range no longer both land
+  ([#247](https://github.com/nhobin219/litelink/issues/247)). pyiceberg 0.12 retried a
+  commit that lost the compare-and-swap itself, up to 4 times, rebuilding it onto the
+  new head without re-running any of litelink's checks (coverage, straddle, duplicate
+  file), so both files landed and the range was served twice. Every table now carries
+  `commit.retry.num-retries = 0`, which a writer's `open` adds to the staging table and
+  a publish to the published one, so `LogTable._commit`'s own retry, which reloads and
+  re-runs the checks, owns every retry. `replace_range` and `evict_below` lose the
+  validation pyiceberg's retry ran, and check on each attempt instead that the live
+  files over their range are the ones the caller decided on, raising pyiceberg's
+  `ValidationException` as before when not. Every caller passes that list (`expected`),
+  so the check also covers the moments between the decision and the first attempt, which
+  pyiceberg's validation did not: a seal on another thread of the handle reloads its
+  table in between, and a change landed under a lapsed claim could then be committed
+  over. `_commit` now makes 40 attempts with backoff capped at 800 ms instead of 8,
+  about the budget the nested loops gave: beside a sealer committing back to back (~8
+  commits a second, one session), a maintainer cycling swap, eviction, property commit
+  and expiry exhausted 8 attempts on 5–6 swaps and evictions in 20 s and 40 on none; at
+  a seal every 100 ms or slower, 8 never ran out. The check costs `replace_range` and
+  `evict_below` one walk of the current snapshot per attempt, one manifest at a time, in
+  the maintenance and publish roles only: measured in one session on a one-column table,
+  an uncontended `evict_below` took 292 ms without it and 357–364 ms with it at 2,001
+  files, and 1,118–1,128 ms against 1,369–1,372 ms at 8,001; `replace_range` 632–634
+  against 771–773 ms and 996–1,010 against 1,226–1,255 ms. On the published table the
+  walk covers all of history: counted on local disk, one manifest list plus one read per
+  1 MiB manifest (3 objects at 8,001 one-column files); on object storage those are GETs
+  past the 64 MiB metadata cache, not measured against one. The loop does not renew the
+  caller's claim, and its worst case (27.7 s of backoff plus 40 attempts' work) is past
+  the 30 s TTL; SPEC §4a says what still holds then.
+
+  pyiceberg reads the property from the table, so 0.15.3 and earlier writers obey it
+  once a 0.15.4 writer has added it, and keep it. Measured on 0.15.1, 0.15.2 and 0.15.3:
+  their register race then lands one file, but their deletes replay a lost race instead
+  of raising, after a lapsed claim: evicted rows kept in staging, a merged file removed
+  unqueued, or a merged file a swap partly overlaps rewritten copy-on-write at a path no
+  SQLite row named first, with the overlapping merge removed unqueued. None serves a row
+  twice. Beside a back-to-back sealer an older maintainer exhausted its 8 attempts on
+  6–8 swaps in 20 s against 0–1 before; at a seal every 250 ms, on none. Finish the
+  rolling restart rather than run mixed versions, and do not roll back: 0.15.3 removes
+  no property, so its writers would then go without delete validation until the property
+  is removed from every table by hand. The property changes in one release rather than
+  AGENTS.md's two (expand, then contract): no reader reads it, and an expand release
+  would only keep the duplicate register on every table one release longer (SPEC §4a).
+  Nonbreaking patch: no API, schema, layout or dependency change, and the property is
+  standard Iceberg that 0.15 readers and DuckDB ignore. Streamcast's floor moves to
+  0.15.4 to get the fix.
+
 ## 0.15.3 — 2026-12-11
 
 ### Fixed

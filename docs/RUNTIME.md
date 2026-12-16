@@ -488,7 +488,10 @@ succeeded because per-attempt names no longer collide.
 
 So the commit declines a range the table already covers, re-checked on every attempt
 because `_commit` reloads between them. The loser's retry now does nothing, and a writer
-arriving after the winner never attempts at all. The lease fence remains as the thing
+arriving after the winner never attempts at all. The loser raises rather than landing only
+because every table turns pyiceberg's own retry off (`commit.retry.num-retries = 0`,
+SPEC §4a): pyiceberg 0.12 would otherwise retry the append onto the new head without
+calling back into the check, and both files would land. The lease fence remains as the thing
 that stops the work early; this is what makes a failure of that fence harmless rather
 than a duplicate.
 

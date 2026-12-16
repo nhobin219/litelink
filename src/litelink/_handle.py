@@ -4041,6 +4041,9 @@ class WriteHandle(LocalReadHandle):
                 merged.end,
                 [uri],
                 properties={ISSUED_PROPERTY: str(self._buffer.next_offset() - 1)},
+                # The files this swap decided to replace, not whatever the
+                # first attempt finds (`LogTable._range_unchanged`).
+                expected=superseded,
             )
             self._buffer.restamp_deletions(
                 superseded, int(datetime.now(UTC).timestamp())
