@@ -9,6 +9,37 @@ minor version carries breaking changes.
 
 ## 0.15.4 — Unreleased
 
+### Added
+
+- **`LogConfig.compact_max_files`: a count trigger for the in-progress file**
+  ([#250](https://github.com/nhobin219/litelink/issues/250), SPEC §5, §6). On a log that
+  flushes, every early copy stays published until the in-progress file is finished, so a
+  stream that takes weeks to fill `target_compact_size` published one file per non-empty
+  flush for weeks (6,714 files at a median of 42 rows on one such log, after 0.15.3). With
+  `compact_max_files=M`, the in-progress file grows once M published copies wait after it,
+  whatever the byte step says, and the next `publish` swaps it in unfinished over those
+  copies and its own previous version, in one commit: at most finished + M + 1 published
+  files. Only published files count and only they are folded, so an unpublished seal still
+  never enters a file holding published rows (#162). A version still owed its swap does not
+  grow until the swap lands, checked again under compaction's claim, so a swap interrupted
+  after its upload is retried to the same name instead of leaving the object in the bucket
+  with nothing to delete it. Nothing finishes a file early, and no rewrite counter stops the
+  trigger: the cost is a formula of the config, about T / (M·b) rewrites per finished file,
+  each uploaded once (docs/API.md, with worked examples). Measured in one session, 200
+  flushed one-seal passes of a target never reached (4 rows, ~1.4 KB per seal): None leaves
+  200 published files and uploads 285,387 bytes in 200 files; M=5 leaves 5 files and
+  uploads 3,669,160 bytes in 239. Against a local rustfs, a publish pass that pushes one seal
+  made 24 requests with the setting off and on; one that also swaps the in-progress file made
+  47, so a swap costs 23 (1 data PUT, 1 data GET, 2 data HEAD, 3 metadata GET, 7 metadata
+  HEAD, 7 metadata PUT, 1 metadata DELETE, 1 LIST), once per growth.
+
+  None, the default, is the behaviour before: nothing grows by count and the in-progress
+  file is swapped only once finished. Nonbreaking patch: the field is new, and 0.15.3's
+  `from_json` ignores the key, so a log a 0.15.4 writer configured still opens there and
+  runs as with None; its next growth then moves the debt to the new version, which it swaps
+  once finished over the last version and the copies, all inside it. Streamcast's floor moves
+  to 0.15.4 to use it.
+
 ### Fixed
 
 - Two owners registering different files for one offset range no longer both land

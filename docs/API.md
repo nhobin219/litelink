@@ -754,7 +754,8 @@ log.sweep(table=None) -> None                           # "staging" | "published
 rows from the buffer to the published table, and steps 4–10 clean up what they left behind.
 
 1. `seal()`: buffer → staging.
-2. `compact()`: merges a run once it has `compact_min_files` files that fit the target.
+2. `compact()`: merges a run once it has `compact_min_files` files that fit the target, and
+   grows the in-progress file a step at a time, or at `compact_max_files` published copies.
 3. `publish()`: staging → published, only what compaction is finished with.
 4. `evict("buffer")`: rows the published table holds, regardless of WAL replication.
 5. `evict("staging")`: files the published table now holds, in the same pass (I4).
@@ -858,6 +859,11 @@ role, and `just demo-maintain` starts all five.
   grows the log's in-progress file a step at a time (`target_compact_step_size`), so staging
   holds one file plus under a step of seals. `compact(flush=True)` only skips the step, which
   rewrites the in-progress file on every call; keep it for shutdown and tests.
+- **Published file count on a slow stream: `compact_max_files`.** A flushed publish leaves
+  one early copy per flush published until the in-progress file is finished, which on a
+  stream that takes weeks to fill the target is one file per flush for weeks. Set
+  `compact_max_files` and the published table holds the in-progress file and at most that
+  many copies instead (see [Bounding the published file count](#bounding-the-published-file-count-compact_max_files)).
 
 The two schedules are independent: an in-progress file that holds published rows never absorbs
 an unpublished seal, so a flushed publish never has to upload a growing file, whichever process
@@ -908,6 +914,64 @@ log's last candidates — and files a raised `target_compact_size` left behind. 
 history at another size, backfill it into a new log created with the target you want and
 `start_offset` at the old log's first offset, then `ingest` the old log's rows in offset order,
 which lands them at the same offsets.
+
+### Bounding the published file count: `compact_max_files`
+
+Until the in-progress file is finished, the early copies a flushed publish pushed stay
+published, one per non-empty flush, because swapping each growing version would upload the
+file again and again. On a stream that fills `target_compact_size` in minutes that is a
+handful of files; on one that takes weeks, it is one file per flush for weeks, and every
+query that cannot prune opens each of them.
+
+`compact_max_files` (None by default) trades uploads for files, per log:
+- **It counts the recompaction candidates after the in-progress file**: the copies a
+  flushed publish has pushed, which compaction folds into it. Neither the in-progress file
+  nor a seal not yet published counts. It is the open stretch's partner to
+  `compact_min_files`, which applies to closed stretches and counts every file.
+- **At that many, the in-progress file grows now**, whatever the byte step says, and the next
+  `publish` swaps it in unfinished over the copies it absorbed and its own previous version,
+  in one commit. The published table's open region is then the in-progress file plus at most
+  `compact_max_files` copies: **at most finished + M + 1 published files.**
+- **A version still owed its swap does not grow** (by count, step or flush) until the swap
+  lands, so a publish and a compaction never act on one version, and a swap interrupted
+  after its upload is retried to the same name rather than left behind in the bucket. In one
+  `advance(flush=True)` the swap runs first, so this delays nothing; with `publish` and
+  `compact` in separate processes, it delays a growth by at most one publish pass.
+- **It never makes a file smaller.** `target_compact_size` and the cut decide file size as
+  before; nothing finishes a file early.
+- **None never grows by count**, and leaves the in-progress file unswapped until it is
+  finished, which is the behaviour before the setting existed. `set_config` turns it on or
+  off at the next decision, on a log with any backlog: turned on, the first growth folds
+  every waiting copy and the next publish swaps them out; turned off, the last swapped
+  version stays published and the finished file is swapped over it.
+
+**The cost is rewrites and uploads, and it is a formula, not a guard.** With T the target,
+b the merged bytes per non-empty flush, f such flushes a day and M the setting:
+- growths a day: f / M, each rewriting the whole in-progress file locally, and the next
+  publish uploading it once;
+- rewrites per finished file: about T / (M·b), averaging T / 2 each;
+- rewrite and upload volume once the file cycles: about (f / M)·T / 2 a day, less while it
+  first fills;
+- published files: at most finished + M + 1;
+- rows can outlive a `truncate` floor by up to T / (f·b) days, the time a file takes to fill,
+  because the in-progress file is one file and truncate removes whole files only. Choose T so
+  that a file fills well inside the log's retention.
+
+Set it only where the target takes more than M flushes to fill; otherwise it adds uploads and
+removes no files. Compaction's memory peak is unchanged, since a count growth streams like a
+step growth; what changes is how often it is reached, f / M times a day. Worked examples, at
+one flush a minute:
+
+| Stream | f a day | b | T, M | Rewrites per file | Growths a day | Rewrite and upload volume | Published files at day 90 (without) |
+|---|---|---|---|---|---|---|---|
+| 1 row a minute, ~300 B merged per row | 1,440 | ~300 B | 512 MiB, 60 | ~29,800: **mistuned**, fills in ~3.4 years | 24 | ~300 MiB a day at day 30, growing linearly | ≤ 61 (129,600) |
+| same | 1,440 | ~300 B | **4 MiB, 60** | ~233; fills in ~10 days | 24 | ~48 MiB a day | ~9 + ≤ 61 |
+| ~480 non-empty flushes a day, merged 4–15 MiB a day | ~480 | ~17 KiB | 512 MiB, 60 | ~512; fills in ~64 days | 8 | ~0.9 GiB a day at day 14, ~2 GiB a day steady | ≤ 61 (~43,000) |
+| same | ~480 | ~17 KiB | **64 MiB, 60** | ~64; fills in 4–16 days | 8 | **~256 MiB a day** | 6–22 + ≤ 61 |
+| ~1,000 rows a second, ~10 MiB merged per flush | 1,440 | ~10 MiB | 512 MiB, any M ≥ 8 | 8, as without it (the step fires first) | — | **+~2 GiB uploaded per finished file** (8 swaps × 256 MiB) | 51 copies per file either way: **leave None** |
+
+A mistuned T shows in the formula before it shows in a bill: the remedy is a smaller
+`target_compact_size` through `set_config`, which rewrites nothing.
 
 ## Observing
 
@@ -1150,6 +1214,7 @@ staging_max_bytes     int | None      = 4 GiB    staging limit by SIZE ON DISK (
 staging_snapshot_retention    timedelta = 15 min   how long the staging table's expired snapshots survive
 published_snapshot_retention  timedelta = 1 hour   how long the published table's expired snapshots survive
 compact_min_files     int             = 4        minimum adjacent files to merge
+compact_max_files     int | None      = None     published copies the in-progress file waits for (None = no count)
 wal_replication       bool            = False    needs an s3:// published table
 wal_retention         timedelta|None  = None     how far back a restore may go
 vacuum_free_ratio     float | None    = None     reclaim buffer dead space at this free share
@@ -1184,7 +1249,8 @@ Frozen dataclass, with `to_json`/`from_json` and one derived property, `compact_
 `set_config` needs no rewrite.
 
 Sizing is two targets, not one, and §7 and §12 are where that argument lives. Validation is at
-construction: `compact_min_files` below 2, neither `staging_retention` nor `staging_max_bytes` set (staging must be bounded), a `target_compact_step_size` outside
+construction: `compact_min_files` below 2, a `compact_max_files` that is not None or an integer
+of at least 1 (`True` included), neither `staging_retention` nor `staging_max_bytes` set (staging must be bounded), a `target_compact_step_size` outside
 `[1, target_compact_size]`, a `target_row_group_size` or `target_row_group_rows` below 1, `wal_retention` without `wal_replication`, `wal_replication` without an s3:// published
 table, a `vacuum_free_ratio` outside `[0, 1]`, and a `compression` this build cannot write are
 each refused.

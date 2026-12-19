@@ -698,6 +698,98 @@ def test_an_unpublished_file_never_grows_a_published_one() -> None:
     assert runs == [stuck[2:]], "a whole target of unpublished seals goes alone"
 
 
+def test_the_open_stretch_grows_at_max_files_candidates() -> None:
+    """`compact_max_files` counts the published candidates after the
+    in-progress file: at that many it grows, however far below the step they
+    are, and one fewer leaves it as it is."""
+    files = sized(40, 1, 1, 1)
+    floor = files[-1].end  # everything is published
+    (st,) = stretches(files, 100)
+
+    def runs(max_files: int | None) -> list[list[DataFile]]:
+        return merges(st, 100, 50, 2, floor, flush=False, max_files=max_files)
+
+    assert runs(None) == [], "3 bytes is under the step of 50"
+    assert runs(3) == [files], "three candidates reach three"
+    assert runs(2) == [files], "and pass two"
+    assert runs(4) == [], "three candidates are one short of four"
+
+
+def test_max_files_counts_only_published_candidates() -> None:
+    """A seal above the floor is neither counted nor folded (#162): it waits
+    for a flush to publish it. The seals above the floor still merge on their
+    own once they fill a target."""
+    files = sized(40, 1, 1, 1, 1, 1)
+    floor = files[3].start  # the in-progress file and two candidates
+    (st,) = stretches(files, 100)
+
+    assert merges(st, 100, 50, 2, floor, flush=False, max_files=2) == [files[:3]], (
+        "two published candidates, and only those folded"
+    )
+    assert merges(st, 100, 50, 2, floor, flush=False, max_files=3) == [], (
+        "the three seals above the floor do not count"
+    )
+
+    stuck = sized(40, 1, 1, 30, 30, 30, 30)
+    (st,) = stretches(stuck, 100)
+    floor = stuck[3].start
+    assert merges(st, 100, 1000, 2, floor, flush=False, max_files=2) == [
+        stuck[:3],
+        stuck[3:],
+    ], "the seals above the floor go alone at a whole target, as before"
+
+
+def test_an_owed_in_progress_file_waits_for_its_swap() -> None:
+    """With `compact_max_files` set, an in-progress file still owed its swap
+    grows by neither trigger, nor by flush; without it, the step still grows
+    it, as before."""
+    files = sized(40, 30, 30)
+    floor = files[-1].end
+    (st,) = stretches(files, 100)
+
+    def runs(max_files: int | None, *, flush: bool = False) -> list[list[DataFile]]:
+        return merges(
+            st, 100, 50, 2, floor, flush=flush, max_files=max_files, head_owed=True
+        )
+
+    assert runs(2) == [], "the count is reached, the swap is not"
+    assert runs(5) == [], "the step is reached, the swap is not"
+    assert runs(5, flush=True) == [], "nor under flush"
+    assert runs(None) == [files], "without the setting the step grows it"
+    assert merges(st, 100, 50, 2, floor, flush=False, max_files=2, head_owed=False) == [
+        files
+    ], "swapped, it grows"
+
+
+def test_compact_max_files_round_trips_and_is_validated(tmp_path: Path) -> None:
+    """Persisted with the log's policy like `target_compact_size`: it survives
+    `to_json`/`from_json` and a reopen, a record written before it reads as
+    None, and only None or an integer of at least 1 is accepted."""
+    config = LogConfig(compact_max_files=7)
+    assert LogConfig.from_json(config.to_json()) == config
+    assert json.loads(config.to_json())["compact_max_files"] == 7
+
+    older = json.loads(LogConfig().to_json())
+    del older["compact_max_files"]
+    assert LogConfig.from_json(json.dumps(older)).compact_max_files is None
+
+    with open_log(tmp_path) as log:
+        log.set_config(replace(log.config, compact_max_files=3))
+
+    with litelink.open(tmp_path, "s") as log:
+        assert log.config.compact_max_files == 3
+
+    for good in (None, 1, 60):
+        validate(SCHEMA, (), LogConfig(compact_max_files=good), None)
+
+    for bad in (0, -1, True, "3", 2.0):
+        with pytest.raises(ValueError, match="compact_max_files"):
+            validate(SCHEMA, (), LogConfig(compact_max_files=bad), None)  # ty: ignore[invalid-argument-type]
+
+    with open_log(tmp_path / "other") as log, pytest.raises(ValueError):
+        log.set_config(replace(log.config, compact_max_files=0))
+
+
 def test_the_open_stretch_is_never_settled() -> None:
     """Files not yet written will join it — pushing it now would publish
     something compaction will replace."""

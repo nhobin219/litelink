@@ -1423,6 +1423,17 @@ file in one commit over the same rows, extending the table when the merged file 
 matched by path; anything else is never swapped. The replaced copies go through the same deletion
 queue and drain as expired metadata, so nothing a live snapshot names is deleted.
 
+A merged file is swapped once it is finished (§6), with one exception a log opts into:
+under `compact_max_files`, each version of the in-progress file grown from published copies is
+swapped in unfinished, over those copies and its own previous version, in one commit. That lines
+up every time, for three reasons. The file's start never changes until it is full: every version
+is a merge of the previous one and the copies after it. Its end is a published file's end, since
+below the floor a merge cuts only at an input file's end and every input is published (§6). So the
+published files over its range are the previous version, or the original copies, and the copies
+it absorbed, each wholly inside it. A growth that crosses the target yields a full file, swapped
+as any finished file is, and a new in-progress file, swapped by this rule; both line up for the
+same reason.
+
 Publish records how far it has registered in `meta`, as one offset under `published_through`
 (`archive_through` on a log from before 0.6, which a writer's `open` renames).
 
@@ -1546,12 +1557,42 @@ its inputs did (by about a third on sealed ticks and order-book snapshots, #158)
 — one a full file follows — never grows, and is merged once when it has `compact_min_files`
 files. The cost is local: eight rewrites of a growing file per finished one at the default
 `target_compact_step_size`, about 4.5 writes per row, and nothing extra to object storage, because
-only a finished file is pushed or swapped (§5). **An in-progress file that holds published rows
-absorbs only published files**: a seal nobody has published would otherwise leave those rows
+only a finished file is pushed or swapped (§5) — unless the log sets `compact_max_files`, below.
+**An in-progress file that holds published rows absorbs only published files**: a seal nobody has published would otherwise leave those rows
 only inside an unfinished file, which the next flushed publish would have to upload as it stands.
 So under a flushing maintainer the newest seals stay as they are until a flush publishes them —
 `advance(flush=True)` publishes before it compacts — and a log that stops flushing merges the
-seals after the floor on their own once they fill a target, so it is never stuck. The merge streams: it reads its
+seals after the floor on their own once they fill a target, so it is never stuck.
+
+**`compact_max_files` bounds the copies by count** (None by default). Until the in-progress file
+is finished, every flush leaves one more early copy published, so a stream that takes weeks to
+fill the target publishes one file per flush for weeks. With the setting, an in-progress file
+holding published rows also grows once that many published files wait after it, whatever the
+step says, and `publish` swaps each such version in unfinished (§5), so the published table's
+open region is the in-progress file plus at most that many copies. The count is of published
+files only, and only they are folded, so the rule above is unchanged; it excludes the
+in-progress file, because the count is what one growth absorbs and one swap removes.
+`stretches`, the cut, settledness (`stable_prefix`), eviction and restore's tail do not change:
+the setting decides only when the open stretch grows and whether its first file may be swapped,
+so publish, eviction and compaction still agree about what is settled. It costs rewrites and
+uploads, not file size: about T / (M·b) rewrites per finished file, for target T, M the setting
+and b the merged bytes per flush, each uploaded once (API.md gives the formula and worked
+examples). No rewrite counter stops it: a T mistuned to the stream's rate is visible in that
+formula from the config, and the remedy, a smaller target, rewrites nothing.
+
+**Under `compact_max_files`, an in-progress file owed a swap does not grow** — by count, step or
+flush — until the swap lands; compaction asks before its claim and again under it. Grown
+first, its debt would move to the new version (`record_merge`), so a crash after the old
+version's upload and before its commit would leave that object in the bucket with no intent,
+no debt and no queue row naming it, and the metadata sweep lists only `metadata/`. Held, the
+retry uploads the same file to the same name and commits it. It also keeps publish and
+compaction apart on the file: publish swaps it only while it is owed, compaction grows it only
+once it is not. The read under the claim is stale only in the safe direction, because a file
+becomes owed only through `record_merge` of a merge that wrote it, under that merge's claim.
+In one `advance(flush=True)` the swap runs before compaction, so this delays nothing; with the
+roles in separate processes it delays a growth by at most one publish pass.
+
+The merge streams: it reads its
 inputs one at a time in offset order, each from the file its run names, gathers whole inputs up to `target_row_group_size`
 (default 64 MiB of Arrow), sorts that by `sort_by` and writes it as one row group. Peak memory
 is about 2.5× the row group, whatever the file's size — measured at 285 MB writing a 512 MB file
@@ -1565,7 +1606,8 @@ between inputs, never inside one that fits, so their offset ranges stay disjoint
 
 ```
 1. Take a stretch of adjacent files under target_compact_size on disk: the open one once the
-   files after its first reach a step (target / 8), a closed one at compact_min_files.
+   files after its first reach a step (target / 8), or number compact_max_files published files
+   and its first is not owed a swap, a closed one at compact_min_files.
 2. Stream them in offset order, target_row_group_size at a time; sort each by `sort_by` and
    write it as one row group, cutting a new file at target_compact_size on disk, between inputs.
 3. Verify the row count and the offset extent against the sources.
@@ -2313,6 +2355,10 @@ staging_snapshot_retention    staging snapshot expiry floor    (> longest local 
 published_snapshot_retention  published snapshot expiry floor  (> longest remote scan; default 1 hour)
 compact_min_files      minimum adjacent files to compact  (default 4; below 2 is refused —
                                                           every run would look mergeable)
+compact_max_files      published copies the in-progress   (None = never by count, the default;
+                       file waits for before it grows     otherwise an int >= 1. Each such growth
+                                                          is swapped in unfinished, so at most
+                                                          finished + M + 1 published files)
 wal_replication        ship the WAL with a sidecar        (needs an s3:// published table)
 wal_retention          how far back a restore may go      (None = litestream's own default)
 ```
