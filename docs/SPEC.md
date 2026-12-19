@@ -1585,7 +1585,12 @@ flush — until the swap lands; compaction asks before its claim and again under
 first, its debt would move to the new version (`record_merge`), so a crash after the old
 version's upload and before its commit would leave that object in the bucket with no intent,
 no debt and no queue row naming it, and the metadata sweep lists only `metadata/`. Held, the
-retry uploads the same file to the same name and commits it. It also keeps publish and
+retry uploads the same file to the same name and commits it. That holds only while the owed
+file is still the open stretch's first file and `compact_max_files` stays set: the gate keys
+on that position, so a `set_config` that turns M off or raises `target_compact_size`, or a
+file at the target landing after it (which closes the stretch, and a closed stretch's merge
+is not gated), lets a merge take the owed file before the retry, and an interrupted upload
+then stays in the bucket with nothing naming it. Rows are unaffected; the cleanup is #252. It also keeps publish and
 compaction apart on the file: publish swaps it only while it is owed, compaction grows it only
 once it is not. The read under the claim is stale only in the safe direction, because a file
 becomes owed only through `record_merge` of a merge that wrote it, under that merge's claim.

@@ -934,7 +934,10 @@ query that cannot prune opens each of them.
   `compact_max_files` copies: **at most finished + M + 1 published files.**
 - **A version still owed its swap does not grow** (by count, step or flush) until the swap
   lands, so a publish and a compaction never act on one version, and a swap interrupted
-  after its upload is retried to the same name rather than left behind in the bucket. In one
+  after its upload is retried to the same name, while the owed file is still the open
+  stretch's first file and the setting stays set. A `set_config` that turns it off or
+  raises `target_compact_size`, or a file at the target landing after it, before the retry
+  can leave that upload in the bucket unnamed; rows are unaffected (#252). In one
   `advance(flush=True)` the swap runs first, so this delays nothing; with `publish` and
   `compact` in separate processes, it delays a growth by at most one publish pass.
 - **It never makes a file smaller.** `target_compact_size` and the cut decide file size as

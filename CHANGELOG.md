@@ -7,7 +7,7 @@ rather than restates it.
 This project follows [Semantic Versioning](https://semver.org/). Before 1.0 the
 minor version carries breaking changes.
 
-## 0.15.4 — Unreleased
+## 0.15.4 — 2026-12-18
 
 ### Added
 
@@ -22,8 +22,11 @@ minor version carries breaking changes.
   files. Only published files count and only they are folded, so an unpublished seal still
   never enters a file holding published rows (#162). A version still owed its swap does not
   grow until the swap lands, checked again under compaction's claim, so a swap interrupted
-  after its upload is retried to the same name instead of leaving the object in the bucket
-  with nothing to delete it. Nothing finishes a file early, and no rewrite counter stops the
+  after its upload is retried to the same name, while the owed file is still the open
+  stretch's first file and M stays set. A `set_config` that turns M off or raises the target,
+  or a file at the target landing after it, before the retry can leave that upload in the
+  bucket with nothing to delete it; rows are unaffected
+  ([#252](https://github.com/nhobin219/litelink/issues/252)). Nothing finishes a file early, and no rewrite counter stops the
   trigger: the cost is a formula of the config, about T / (M·b) rewrites per finished file,
   each uploaded once (docs/API.md, with worked examples). Measured in one session, 200
   flushed one-seal passes of a target never reached (4 rows, ~1.4 KB per seal): None leaves
