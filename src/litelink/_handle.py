@@ -3601,6 +3601,12 @@ class WriteHandle(LocalReadHandle):
         neighbours, a retired log's last candidates, or files pushed by an
         earlier version that a restore did not bring back.
 
+        Until the in-progress file is finished, its early copies stay published
+        one per flush. With `compact_max_files` set, they number at most that
+        many: compaction grows the file once that many wait after it, and this
+        swaps each such version in unfinished, over the copies and the
+        previous version, before it pushes anything new.
+
         **Publishing only**, a building block. Expiring the published table and
         sweeping it are routines of their own (`expire_published`, `sweep`),
         so an orchestrator can schedule them apart from this (#118);
@@ -3963,12 +3969,21 @@ class WriteHandle(LocalReadHandle):
         yet pushed, which one commit both replaces and extends.
 
         **Only once it is finished** — settled: full, or a stretch compaction
-        will not touch again (#162). The in-progress file is rewritten every
-        step until it is full, and swapping each version would upload a growing
+        will not touch again (#162) — **or, with `compact_max_files`, when it is
+        the in-progress file.** The in-progress file is rewritten every step
+        until it is full, and swapping each version would upload a growing
         file again and again; its rows are published already, as the early
-        copies it will replace. The exception is a straddler under `flush`: its
-        rows above the floor are published nowhere else, and a flush asks for
-        exactly that, at the cost of uploading the file as it stands.
+        copies it will replace. So by default it waits, and the copies stay
+        published, one per flush, until it is finished. `compact_max_files`
+        trades that the other way, for a log whose target takes many flushes to
+        fill: each version owed a swap (grown from published copies, so wholly
+        under the floor) is swapped in as it stands, over the published copies
+        it absorbed and its own previous version, in one commit, and the
+        version after it does not grow until that swap lands
+        (`Maintenance.swap_window`, `merges`). The other exception is a
+        straddler under `flush`: its rows above the floor are published nowhere
+        else, and a flush asks for exactly that, at the cost of uploading the
+        file as it stands.
 
         **Only what lines up.** The published files the swap replaces are the
         ones overlapping the merged file's range, and every one of them must
@@ -3989,12 +4004,17 @@ class WriteHandle(LocalReadHandle):
         """
         owed = self._buffer.awaiting_swaps()
         files = self._table.data_files()
-        unsettled = self._maintenance.unsettled_from(files)
+        window = self._maintenance.swap_window(files, floor)
         candidates = [
             f
             for index, f in enumerate(files)
             if (self._layout.relative(f.path) in owed or f.start < floor < f.end)
-            and (finish or index < unsettled or (flush and f.start < floor < f.end))
+            and (
+                finish
+                or index < window.unsettled
+                or f is window.head
+                or (flush and f.start < floor < f.end)
+            )
         ]
         if not candidates:
             return floor
@@ -4795,6 +4815,21 @@ def validate(
             "eviction pins on it and the staging table grows without bound, while "
             "every pass rewrites every file to no purpose. Merging a run of one "
             "is a no-op rewrite in any case"
+        )
+        raise ValueError(msg)
+
+    if config.compact_max_files is not None and (
+        type(config.compact_max_files) is not int or config.compact_max_files < 1
+    ):
+        # `type(...) is not int` rather than `isinstance`, because True is an
+        # int: stored as JSON it reads back as `true`, and as a count it would
+        # mean 1 — a setting that rewrites the in-progress file on every flush,
+        # written by a typo.
+        msg = (
+            f"compact_max_files must be None or an integer of at least 1: "
+            f"{config.compact_max_files!r}. It is how many published files may "
+            "wait after the in-progress file before it grows, and at zero it "
+            "would grow with nothing to absorb"
         )
         raise ValueError(msg)
 

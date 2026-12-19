@@ -245,6 +245,17 @@ def row_groups(
 
 
 @dataclass(frozen=True)
+class SwapWindow:
+    """What `publish` may swap in now (`Maintenance.swap_window`)."""
+
+    # The index of the first file compaction may still merge (`unsettled_from`).
+    unsettled: int
+    # The in-progress file, when `compact_max_files` lets it be swapped in
+    # unfinished; None otherwise.
+    head: DataFile | None
+
+
+@dataclass(frozen=True)
 class Stretch:
     """Adjacent staging files compaction treats as one unit (`stretches`)."""
 
@@ -300,6 +311,8 @@ def merges(
     floor: int,
     *,
     flush: bool,
+    max_files: int | None = None,
+    head_owed: bool = False,
 ) -> list[list[DataFile]]:
     """The runs compaction merges from `stretch` now, each into files of its
     own; `floor` is the first offset the published table does not hold.
@@ -322,6 +335,24 @@ def merges(
     in. The seals after the floor wait for that, or — if no flush ever comes —
     until they fill a whole target, when they are merged into files of their
     own, so a log that flushed once and stopped is never stuck.
+
+    **With `max_files`** (`compact_max_files`), the in-progress file holding
+    published rows also grows once `max_files` published files wait after it,
+    whatever the step says, and `publish` swaps each such version in
+    unfinished (`Maintenance.swap_window`). Only published files count, and
+    only they are folded, so the rule above holds unchanged. The file does not
+    count itself: the count is what one growth absorbs and one swap removes.
+
+    **And never while `head_owed`**: with `max_files` set, an in-progress file
+    still awaiting its swap does not grow, by count, step or flush, until that
+    swap lands. Grown first, its debt would move to the new version, so a
+    crash after the old version's upload and before its commit would leave
+    that object in the bucket with nothing to retry or delete it; and a
+    publish could upload a version this merge is replacing. Publish swaps the
+    file only while it is owed and compaction grows it only once it is not, so
+    the two never act on one version. Without `max_files` the file is never
+    swapped unfinished, so nothing waits: the debt moves to each version until
+    the finished one is swapped, as before.
     """
     files = stretch.files
     if not stretch.open:
@@ -332,16 +363,37 @@ def merges(
 
     published = [f for f in files if f.end <= floor]
     after = [f for f in files if f.start >= floor]
-    due = [published] if _grows(published, step, flush=flush) else []
+    gated = max_files is not None and head_owed
+    due = (
+        [published]
+        if not gated and _grows(published, step, flush=flush, max_files=max_files)
+        else []
+    )
     if len(after) >= 2 and sum(f.size for f in after) >= target:
         due.append(after)
 
     return due
 
 
-def _grows(files: Sequence[DataFile], step: int, *, flush: bool) -> bool:
-    """Whether an in-progress file absorbs the files after it now."""
-    return len(files) >= 2 and (flush or sum(f.size for f in files[1:]) >= step)
+def _grows(
+    files: Sequence[DataFile],
+    step: int,
+    *,
+    flush: bool,
+    max_files: int | None = None,
+) -> bool:
+    """Whether an in-progress file, `files[0]`, absorbs the files after it
+    now: at once with `flush`, once they reach `step` bytes on disk, or, with
+    `max_files`, once there are that many of them. `merges` passes `max_files`
+    only for published files, the only ones it counts."""
+    if len(files) < 2:
+        return False
+
+    return (
+        flush
+        or sum(f.size for f in files[1:]) >= step
+        or (max_files is not None and len(files) - 1 >= max_files)
+    )
 
 
 def stable_prefix(
@@ -545,11 +597,13 @@ class Maintenance:
         self._table.reload()
         pending = self.merge_candidates(self._table.data_files())
 
-        # One read, so the two limits describe the same policy.
+        # One read, so the limits describe the same policy.
         config = self.config
         target = config.compact_size
         floor = self.published_through() + 1
+        owed = self._buffer.awaiting_swaps()
         for stretch in stretches(pending, target):
+            head = stretch.files[0]
             for run in merges(
                 stretch,
                 target,
@@ -557,8 +611,14 @@ class Maintenance:
                 config.compact_min_files,
                 floor,
                 flush=flush,
+                max_files=config.compact_max_files,
+                head_owed=stretch.open and self._key(head.path) in owed,
             ):
-                self._rewrite_run(self._table, run)
+                # Read before the claim, so `_rewrite_run` asks again under
+                # it: a growth of the in-progress file waits for its swap.
+                self._rewrite_run(
+                    self._table, run, grows=stretch.open and run[0] is head
+                )
 
     def unsettled_from(self, files: Sequence[DataFile]) -> int:
         """The index in `files` — the staging table's, in offset order — of
@@ -574,6 +634,34 @@ class Maintenance:
         config = self.config
 
         return stable_prefix(files, config.compact_size, config.compact_min_files)
+
+    def swap_window(self, files: Sequence[DataFile], floor: int) -> SwapWindow:
+        """Which of `files` — the staging table's, in offset order — a swap
+        may take now, given `floor`, the first offset the published table does
+        not hold (`_swap_merged`).
+
+        `unsettled` is `unsettled_from`'s answer: every file before it is
+        finished. `head` is the in-progress file when `compact_max_files` is
+        set and the file lies wholly under the floor, so swapping it in
+        replaces published rows and extends nothing; otherwise None. With the
+        setting, every version of that file that grew from published copies is
+        swapped in unfinished (`merges`).
+
+        One method, reading the policy once, so the two answers cannot come
+        from two different reads of it.
+        """
+        config = self.config
+        unsettled = stable_prefix(files, config.compact_size, config.compact_min_files)
+        if config.compact_max_files is None:
+            return SwapWindow(unsettled, None)
+
+        grouped = stretches(files, config.compact_size)
+        if not grouped or not grouped[-1].open:
+            return SwapWindow(unsettled, None)
+
+        head = grouped[-1].files[0]
+
+        return SwapWindow(unsettled, head if head.end <= floor else None)
 
     def merge_candidates(self, files: Sequence[DataFile]) -> list[DataFile]:
         """The staging files compaction may merge: those past the settled
@@ -617,7 +705,9 @@ class Maintenance:
             for key, size in self._buffer.file_bytes().items()
         }
 
-    def _rewrite_run(self, table: LogTable, run: list[DataFile]) -> None:
+    def _rewrite_run(
+        self, table: LogTable, run: list[DataFile], *, grows: bool = False
+    ) -> None:
         """Replace a stretch of adjacent staging files with merged ones, in one
         commit: claimed before any file exists, re-sorted a row group at a
         time, verified, its sources queued before the commit that supersedes
@@ -626,6 +716,10 @@ class Maintenance:
         One file, or several when the merge crosses `target_compact_size`:
         the file is cut there, at an input boundary, and the rest starts the
         next — the in-progress file of #162.
+
+        `grows` says the run starts with the in-progress file. With
+        `compact_max_files` set, such a run is not merged while that file is
+        still owed a swap (`merges`), asked again under the claim.
         """
         start, end = run[0].start, run[-1].end
         # Unique per attempt. See `compaction_path`: a fixed name made a
@@ -668,6 +762,24 @@ class Maintenance:
         # pins on it.
         candidates = {f.path for f in self.merge_candidates(current)}
         if not all(f.path in live and f.path in candidates for f in run):
+            claim.release()
+
+            return
+
+        # The gate, re-read now that the range is held (`merges`): the pass
+        # read the debt and the policy before the claim — the policy may
+        # have gained `compact_max_files` since — and a growth that lands
+        # while `publish` swaps the same version leaves that upload with
+        # nothing to retry or delete it. Stale only in the safe direction: a
+        # file becomes owed solely through the `record_merge` of the merge
+        # that wrote it, under that merge's claim over the range this one now
+        # holds, so a file read here as not owed stays so while this claim
+        # holds, and one read as owed only waits a pass longer.
+        if (
+            grows
+            and self.config.compact_max_files is not None
+            and self._key(run[0].path) in self._buffer.awaiting_swaps()
+        ):
             claim.release()
 
             return

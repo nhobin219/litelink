@@ -201,3 +201,55 @@ def test_a_tail_that_cannot_be_downloaded_does_not_fail_the_restore(
         seal(restored, 3)
         restored.advance(flush=True)
         assert restored.scan().read_all().num_rows == 4 * PER_SEAL
+
+
+def test_restore_brings_back_the_swapped_head_and_its_copies(tmp_path: Path) -> None:
+    """With `compact_max_files`, the published tail is the in-progress file's
+    last swapped version and at most that many copies after it. A restore with
+    no replica brings them all back under their own paths, owing nothing, so
+    the restored log grows the file over them and swaps the new version in,
+    and the published table stays as bounded as it was."""
+    max_files = 2
+    where = f"file://{tmp_path / 'published'}"
+    config = LogConfig(
+        target_seal_size=1 << 30,
+        target_row_group_rows=PER_SEAL,
+        compact_min_files=2,
+        staging_snapshot_retention=timedelta(0),
+        published_snapshot_retention=timedelta(0),
+        target_compact_size=1 << 30,
+        compact_max_files=max_files,
+    )
+    first = tmp_path / "first"
+    with litelink.new(
+        first, "s", schema=SCHEMA, sort_by=("event_ts",), config=config, published=where
+    ) as log:
+        for index in range(8):
+            seal(log, index)
+            log.advance(flush=True)
+
+        tail = published_files(log)
+        assert is_compacted(tail[0].path), "a swapped in-progress file leads it"
+        assert 1 < len(tail) <= max_files + 1
+
+    shutil.rmtree(first)
+    with litelink.restore(
+        tmp_path / "second", "s", published=where, config=config
+    ) as restored:
+        published = restored._published.require()
+        staging = restored._table.data_files()
+        assert [published.uri(restored._layout.relative(f.path)) for f in staging] == [
+            f.path for f in tail
+        ], "the head and its copies, under their own paths"
+        assert restored._buffer.awaiting_swaps() == set(), "owing nothing"
+
+        for index in range(8, 16):
+            seal(restored, index)
+            restored.advance(flush=True)
+            assert len(published_files(restored)) <= max_files + 1, f"seal {index}"
+
+        (grown,) = [f for f in published_files(restored) if is_compacted(f.path)]
+        assert grown.start == 1, "a new version swapped over the restored ones"
+        assert not {f.path for f in tail} & {f.path for f in published_files(restored)}
+        offsets = restored.scan().read_all().column("litelink_offset").to_pylist()
+        assert len(offsets) == len(set(offsets)) == 16 * PER_SEAL, "every row once"

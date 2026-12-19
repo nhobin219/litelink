@@ -10,20 +10,25 @@ default, so none of this needs object storage.
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from litelink import LogConfig, WriteHandle
+from litelink._buffer import Buffer
 from litelink._layout import is_compacted
+from litelink._maintenance import CONFIG_KEY, Maintenance, stretches
 from litelink._table import LogTable
 from tests.test_log import open_log, read_all, rows
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Callable
 
+    from litelink._claim import Claim
     from litelink._table import DataFile
 
 PER_SEAL = 4
@@ -358,3 +363,516 @@ def test_retire_swaps_the_tail_in_although_it_is_unfinished(
         assert tail.end == 8 * PER_SEAL + 1
         assert log._table.span() is None, "nothing left local"
         assert len(read_all(log)) == 8 * PER_SEAL
+
+
+# -- compact_max_files ------------------------------------------------------
+#
+# A count trigger for the in-progress file: once that many published
+# candidates wait after it, it grows, and the next publish swaps it in
+# unfinished over the copies it absorbed and its own previous version. The
+# target here is never reached, so only the count grows the file.
+
+NEVER = 1 << 30
+# Enough flushed passes for a few files to finish under `sized_log`'s target.
+TODAY_PASSES = 16
+
+
+def counting_log(
+    tmp_path: Path, max_files: int | None, **overrides: Any
+) -> WriteHandle:
+    """`sized_log` with a target no test reaches, and `compact_max_files`."""
+    log = sized_log(tmp_path, **overrides)
+    log.set_config(
+        replace(log.config, target_compact_size=NEVER, compact_max_files=max_files)
+    )
+
+    return log
+
+
+def head(log: WriteHandle) -> DataFile:
+    """The in-progress file: the open stretch's first."""
+    *_, last = stretches(log._table.data_files(), log.config.compact_size)
+    assert last.open, "no file is in progress"
+
+    return last.files[0]
+
+
+def heads(log: WriteHandle) -> list[DataFile]:
+    """The in-progress file, if there is one."""
+    grouped = stretches(log._table.data_files(), log.config.compact_size)
+
+    return [grouped[-1].files[0]] if grouped and grouped[-1].open else []
+
+
+def owed(log: WriteHandle, data_file: DataFile) -> bool:
+    return log._layout.relative(data_file.path) in log._buffer.awaiting_swaps()
+
+
+def uri(log: WriteHandle, data_file: DataFile) -> str:
+    published = log._published.require()
+
+    return published.uri(log._layout.relative(data_file.path))
+
+
+def exactly_once(log: WriteHandle, count: int) -> None:
+    """Every row once: the scan's offsets are `count` distinct ones, and the
+    published table's files are disjoint and hold exactly what the watermark
+    names."""
+    offsets = log.scan().read_all().column("litelink_offset").to_pylist()
+    assert len(offsets) == len(set(offsets)) == count, "every row, exactly once"
+    files = published_files(log)
+    assert all(a.end <= b.start for a, b in zip(files, files[1:], strict=False))
+    assert sum(f.rows for f in files) == log.published_through()
+
+
+def unfinished_uploads(log: WriteHandle) -> list[DataFile]:
+    """The compacted files the published table holds under the target."""
+    target = log.config.compact_size
+
+    return [f for f in published_files(log) if is_compacted(f.path) and f.size < target]
+
+
+def orphans(log: WriteHandle) -> set[str]:
+    """Data objects in the published directory that nothing references and
+    nothing will delete: neither the published table nor the deletion queue
+    names them."""
+    root = Path(log._published.uri.removeprefix("file://"))
+    present = {f"file://{p}" for p in root.rglob("*.parquet")}
+    named = {f.path for f in published_files(log)} | set(log._buffer.queued_deletions())
+
+    return present - named
+
+
+def during_merges(
+    monkeypatch: pytest.MonkeyPatch, hook: Callable[[list[DataFile]], None]
+) -> list[int]:
+    """Run `hook(run)` once, inside the next merge, after `_rewrite_run` has
+    re-read its premise under the claim and before a byte is written; returns
+    a list that records each call."""
+    real = Maintenance._write_merge
+    calls: list[int] = []
+
+    def hooked(self: Maintenance, table: LogTable, run: list[DataFile], *a: Any) -> Any:
+        if not calls:
+            calls.append(len(run))
+            hook(run)
+
+        return real(self, table, run, *a)
+
+    monkeypatch.setattr(Maintenance, "_write_merge", hooked)
+
+    return calls
+
+
+def owed_head_with_a_candidate(
+    log: WriteHandle, monkeypatch: pytest.MonkeyPatch
+) -> int:
+    """With `compact_max_files=1`: leave the in-progress file owed a swap with
+    a published candidate after it, which is how a publish running beside a
+    growth leaves it; the next seal's index.
+
+    The candidate cannot come from one thread's passes, which swap before they
+    push: it is pushed by a flushed publish run from inside the growth.
+    """
+    seal(log, 1)
+    log.advance(flush=True)  # pushes 0 and 1, grows them
+    seal(log, 2)
+
+    def beside(run: list[DataFile]) -> None:
+        seal(log, 3)
+        log.publish(flush=True)
+
+    calls = during_merges(monkeypatch, beside)
+    log.advance(flush=True)  # swaps, pushes 2, grows; 3 is pushed beside it
+    monkeypatch.undo()
+    assert calls, "the growth ran"
+    current = head(log)
+    assert owed(log, current), "the grown file is owed its swap"
+    after = [f for f in log._table.data_files() if f.start >= current.end]
+    assert [f.start for f in after] == [3 * PER_SEAL + 1]
+    assert log.published_through() >= after[0].end - 1, "and the candidate is published"
+
+    return 4
+
+
+def test_the_swap_replaces_the_previous_in_progress_version(tmp_path: Path) -> None:
+    """Each version of the in-progress file grown by count is swapped in over
+    the published copies it absorbed and the version before it, in one commit:
+    the published table holds one compacted file from the file's start, and
+    each version it replaced waits in the deletion queue."""
+    with counting_log(
+        tmp_path, 2, published_snapshot_retention=timedelta(hours=1)
+    ) as log:
+        versions: list[str] = []
+        for index in range(1, 12):
+            seal(log, index)
+            log.advance(flush=True)
+
+            compacted = [f for f in published_files(log) if is_compacted(f.path)]
+            assert len(compacted) <= 1
+            if compacted:
+                assert compacted[0].start == 1, "every version starts where it did"
+                if not versions or versions[-1] != compacted[0].path:
+                    versions.append(compacted[0].path)
+
+        assert len(versions) >= 3, "swapped in unfinished, version after version"
+        queued = set(log._buffer.queued_deletions())
+        live = {f.path for f in published_files(log)}
+        for previous in versions[:-1]:
+            assert previous in queued, "the previous version is queued for deletion"
+            assert previous not in live
+
+        exactly_once(log, 12 * PER_SEAL)
+
+
+def test_compact_max_files_none_is_todays_behaviour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """None, and a config written before the setting existed, behave alike and
+    as before: the in-progress file grows by step only and is never uploaded
+    unfinished, its debt moving to each version until it is finished."""
+    commits: list[int] = []
+    real = LogTable._commit
+
+    def counted(self: LogTable, operation: Any) -> None:
+        if self._is_published:
+            commits[-1] += 1
+
+        real(self, operation)
+
+    monkeypatch.setattr(LogTable, "_commit", counted)
+
+    def trace(root: Path, *, absent: bool) -> list[Any]:
+        commits.append(0)
+        steps: list[Any] = []
+        with sized_log(root) as log:
+            if absent:
+                stored = json.loads(log._buffer.get_meta(CONFIG_KEY) or "{}")
+                del stored["compact_max_files"]
+                log._buffer.set_meta(CONFIG_KEY, json.dumps(stored))
+            else:
+                log.set_config(replace(log.config, compact_max_files=None))
+
+            assert log.config.compact_max_files is None
+            held_owed = False
+            for index in range(1, TODAY_PASSES):
+                seal(log, index)
+                log.advance(flush=True)
+
+                assert not unfinished_uploads(log), "never uploaded unfinished"
+                staging = log._table.data_files()
+                debts = {
+                    (f.start, f.end)
+                    for f in staging
+                    if log._layout.relative(f.path) in log._buffer.awaiting_swaps()
+                }
+                held_owed |= any((f.start, f.end) in debts for f in heads(log))
+                steps.append(
+                    (
+                        [(f.start, f.end, f.size) for f in staging],
+                        [(f.start, f.end, f.size) for f in published_files(log)],
+                        sorted(debts),
+                    )
+                )
+
+            assert held_owed, "an unfinished file carried its debt"
+            assert finished(log, published_files(log)), "and was swapped finished"
+            exactly_once(log, TODAY_PASSES * PER_SEAL)
+
+        return steps
+
+    assert trace(tmp_path / "absent", absent=True) == trace(
+        tmp_path / "none", absent=False
+    )
+    assert commits[0] == commits[1], "the same published commits"
+
+
+@pytest.mark.slow
+def test_a_slow_stream_keeps_its_published_files_under_max_files(
+    tmp_path: Path,
+) -> None:
+    """One seal per flushed pass and a target never reached: without the
+    setting, every seal stays published as itself. With it, the published table
+    holds the in-progress file and at most `compact_max_files` copies, and
+    every row exactly once, after every pass."""
+    max_files = 5
+    with counting_log(tmp_path, max_files) as log:
+        for index in range(1, 200):
+            seal(log, index)
+            log.advance(flush=True)
+
+            files = published_files(log)
+            done = [f for f in files if f.size >= log.config.compact_size]
+            assert len(files) <= max_files + 1 + len(done), f"pass {index}"
+            assert sum(f.rows for f in files) == (index + 1) * PER_SEAL
+            assert all(a.end <= b.start for a, b in zip(files, files[1:], strict=False))
+
+        exactly_once(log, 200 * PER_SEAL)
+
+
+def test_a_swap_interrupted_after_upload_is_retried_before_the_head_grows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uploaded, never committed: the in-progress file is still owed, so it
+    does not grow — though a candidate waits after it — and the next pass
+    uploads the same file to the same name and commits it. Grown instead, its
+    debt would move to the new version and the uploaded object would be left
+    in the bucket with nothing to delete it."""
+    with counting_log(tmp_path, 1) as log:
+        index = owed_head_with_a_candidate(log, monkeypatch)
+        interrupted = head(log)
+
+        real = LogTable.replace_range
+
+        def dying(self: LogTable, *args: Any, **kwargs: Any) -> None:
+            if self._is_published:
+                msg = "the process died before the commit"
+                raise RuntimeError(msg)
+
+            real(self, *args, **kwargs)
+
+        monkeypatch.setattr(LogTable, "replace_range", dying)
+        with pytest.raises(RuntimeError, match="before the commit"):
+            log.advance(flush=True)
+
+        monkeypatch.undo()
+        landed = Path(uri(log, interrupted).removeprefix("file://"))
+        assert landed.exists(), "uploaded"
+        assert head(log).path == interrupted.path, "not grown while owed"
+
+        log.advance(flush=True)
+        assert uri(log, interrupted) in {f.path for f in published_files(log)}, (
+            "the retry committed the same name"
+        )
+        for _ in range(3):
+            seal(log, index)
+            index += 1
+            log.advance(flush=True)
+
+        log.reclaim("published")
+        assert orphans(log) == set(), "no object left unreferenced and unqueued"
+        exactly_once(log, index * PER_SEAL)
+
+
+def test_a_swap_whose_commit_landed_unacknowledged_is_cleared_by_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The commit lands, then the process loses it: the next pass finds the
+    file's name in the published table, clears its debt without swapping it
+    again, and the next version is swapped over it."""
+    with counting_log(tmp_path, 2) as log:
+        index = 1
+        while not owed(log, head(log)):
+            seal(log, index)
+            index += 1
+            log.advance(flush=True)
+
+        landed = head(log)
+        real = Buffer.confirm_published
+
+        def lost(self: Buffer, through: int, uris: Any = ()) -> None:
+            if any(is_compacted(u) for u in uris):
+                msg = "the acknowledgement was lost"
+                raise RuntimeError(msg)
+
+            real(self, through, uris)
+
+        monkeypatch.setattr(Buffer, "confirm_published", lost)
+        with pytest.raises(RuntimeError, match="acknowledgement"):
+            log.advance(flush=True)
+
+        monkeypatch.undo()
+        assert uri(log, landed) in {f.path for f in published_files(log)}
+        assert owed(log, landed), "still owed, as far as the log knows"
+
+        commits: list[str] = []
+        real_replace = LogTable.replace_range
+
+        def counted(self: LogTable, *args: Any, **kwargs: Any) -> None:
+            if self._is_published:
+                commits.append(str(args[2]))
+
+            real_replace(self, *args, **kwargs)
+
+        monkeypatch.setattr(LogTable, "replace_range", counted)
+        log.advance(flush=True)
+        monkeypatch.undo()
+        assert not commits, "cleared by path, not swapped again"
+        assert not owed(log, landed)
+        assert log._buffer.intents(log._published.uri) == [], "intent confirmed"
+        exactly_once(log, index * PER_SEAL)
+
+        while uri(log, landed) in {f.path for f in published_files(log)}:
+            assert index < 20, "the landed version was never replaced"
+            seal(log, index)
+            index += 1
+            log.advance(flush=True)
+
+        compacted = [f for f in published_files(log) if is_compacted(f.path)]
+        assert [f.start for f in compacted] == [1], "the next version replaced it"
+        exactly_once(log, index * PER_SEAL)
+
+
+def test_compaction_beside_a_flushed_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Publish swaps the in-progress file only while it is owed, and
+    compaction grows it only once it is not, so neither acts on a version the
+    other is working on: (a) a compaction run while a swap uploads leaves the
+    owed file alone; (b) a publish run while a growth writes swaps nothing it
+    reads; (c) a growth planned before the setting was turned on, and so
+    before the gate, is refused under its claim."""
+    # (a) compaction from inside the swap's upload.
+    with counting_log(tmp_path / "a", 1) as log:
+        index = owed_head_with_a_candidate(log, monkeypatch)
+        swapping = head(log)
+        real_put = LogTable.put
+        ran: list[str] = []
+
+        def put(self: LogTable, source: Path, rel_path: str) -> None:
+            if is_compacted(rel_path) and not ran:
+                ran.append(rel_path)
+                log.compact()
+                assert head(log).path == swapping.path, "the owed file is left alone"
+
+            real_put(self, source, rel_path)
+
+        monkeypatch.setattr(LogTable, "put", put)
+        log.advance(flush=True)
+        monkeypatch.undo()
+        assert ran == [log._layout.relative(swapping.path)], "the swap uploaded it"
+        assert uri(log, swapping) in {f.path for f in published_files(log)}
+        exactly_once(log, index * PER_SEAL)
+
+    # (b) a flushed publish from inside a growth of a file owed nothing and
+    # never published as itself: a merge that crashed between its staging
+    # commit and recording its debt leaves exactly that.
+    with counting_log(tmp_path / "b", 1) as log:
+        index = owed_head_with_a_candidate(log, monkeypatch)
+        growing = head(log)
+        log._buffer.clear_swap(log._layout.relative(growing.path))
+
+        def beside(run: list[DataFile]) -> None:
+            assert run[0].path == growing.path
+            before = published_files(log)
+            seal(log, index)
+            log.publish(flush=True)
+            after = published_files(log)
+            low, high = run[0].start, run[-1].end
+            assert [f.path for f in after if f.start < high and f.end > low] == [
+                f.path for f in before if f.start < high and f.end > low
+            ], "nothing the merge reads was swapped"
+            assert after[-1].end == (index + 1) * PER_SEAL + 1, "the seal was pushed"
+
+        calls = during_merges(monkeypatch, beside)
+        log.compact()
+        monkeypatch.undo()
+        assert calls, "the growth ran"
+        grown = head(log)
+        assert owed(log, grown), "the new version owes its swap"
+        log.advance(flush=True)
+        assert uri(log, grown) in {f.path for f in published_files(log)}, (
+            "and is swapped over everything before it"
+        )
+        exactly_once(log, (index + 1) * PER_SEAL)
+
+    # (c) a growth planned under None, gated only by the read under its claim.
+    with sized_log(tmp_path / "c") as log:
+        seal(log, 1)
+        log.advance(flush=True)
+        planned = head(log)
+        assert owed(log, planned), "grown by step, unfinished, owed"
+        seal(log, 2)
+        log.publish(flush=True)  # a candidate after it, its step reached
+        real_claim = Buffer.claim
+        flipped: list[bool] = []
+
+        def claim(self: Buffer, kind: str, *args: Any, **kwargs: Any) -> Claim:
+            if kind == "compact" and not flipped:
+                # Planned already, from a policy without the setting.
+                flipped.append(True)
+                log.set_config(replace(log.config, compact_max_files=1))
+
+            return real_claim(self, kind, *args, **kwargs)
+
+        monkeypatch.setattr(Buffer, "claim", claim)
+        log.compact()
+        monkeypatch.undo()
+        assert flipped, "a growth was planned"
+        assert head(log).path == planned.path, "refused under the claim"
+        assert owed(log, planned)
+
+        seal(log, 3)
+        log.advance(flush=True)
+        assert uri(log, planned) in {f.path for f in published_files(log)}, (
+            "swapped, then grown"
+        )
+        exactly_once(log, 4 * PER_SEAL)
+
+
+@pytest.mark.slow
+def test_enabling_then_disabling_max_files_on_a_backlog(tmp_path: Path) -> None:
+    """A log that flushed hundreds of seals without the setting holds them all
+    published. Turned on, the first growth folds them all and the next publish
+    swaps them out. Turned off again, the swapped version stays, nothing is
+    uploaded unfinished, and the finished file is swapped over it."""
+    max_files = 10
+    with counting_log(tmp_path, None) as log:
+        index = 1
+        for index in range(1, 300):
+            seal(log, index)
+            if index % 30 == 0:
+                log.advance(flush=True)
+
+        index = 300
+        log.advance(flush=True)
+        assert len(published_files(log)) == 300, "every seal published as itself"
+
+        log.set_config(replace(log.config, compact_max_files=max_files))
+        for _ in range(2):
+            seal(log, index)
+            index += 1
+            log.advance(flush=True)
+
+        files = published_files(log)
+        assert len(files) <= max_files + 1, "within two passes"
+        exactly_once(log, index * PER_SEAL)
+        (swapped,) = [f for f in files if is_compacted(f.path)]
+
+        log.set_config(replace(log.config, compact_max_files=None))
+        for _ in range(15):
+            seal(log, index)
+            index += 1
+            log.advance(flush=True)
+            assert [f.path for f in unfinished_uploads(log)] == [swapped.path], (
+                "nothing uploaded unfinished once it is off"
+            )
+
+        # A target the next growth crosses, finishing the file.
+        log.set_config(
+            replace(
+                log.config,
+                target_compact_size=swapped.size + 1,
+                target_compact_step_size=1,
+            )
+        )
+        for _ in range(2):
+            seal(log, index)
+            index += 1
+            log.advance(flush=True)
+
+        files = published_files(log)
+        finished_files = finished(log, files)
+        assert [f.start for f in finished_files] == [1], "finished, and swapped"
+        assert swapped.path not in {f.path for f in files}, "over the last version"
+        exactly_once(log, index * PER_SEAL)
+
+        # The next in-progress file grows by step, owes its swap, and waits.
+        for _ in range(3):
+            seal(log, index)
+            index += 1
+            log.advance(flush=True)
+            assert not unfinished_uploads(log), "not uploaded unfinished"
+
+        assert owed(log, head(log)), "it grew"
+        exactly_once(log, index * PER_SEAL)

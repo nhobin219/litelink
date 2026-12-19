@@ -319,6 +319,39 @@ class LogConfig:
     upload_concurrency: int = 4
     upload_part_size: int = 16 * 1024 * 1024
 
+    # §6. The open stretch's partner to `compact_min_files`, which applies to
+    # closed stretches only: how many RECOMPACTION CANDIDATES may wait after
+    # the in-progress file — the files a flushed publish has already pushed as
+    # early copies, which compaction will fold into it — before it grows,
+    # whatever the byte step says. The next `publish` then swaps the grown
+    # file in, unfinished, over the copies it absorbed and its own previous
+    # version, in one commit. So the published table's open region is the
+    # in-progress file plus at most this many copies: a log publishes at most
+    # finished + M + 1 files, where without it a stream that takes weeks to
+    # fill `target_compact_size` publishes one file per flush for weeks.
+    #
+    # It counts neither the in-progress file nor a seal not yet published.
+    # Not the in-progress file, because the count is what one growth absorbs
+    # and one swap removes, which is what makes the bound read M + 1, and it
+    # is what the step measures too; counted, 1 would mean growing with no
+    # candidates at all. Not an unpublished seal, because the file never
+    # grows from one (#162). `compact_min_files` counts every file because a
+    # closed stretch has no in-progress file.
+    #
+    # It never makes a file smaller: the cut and `target_compact_size` decide
+    # file size as before. What it costs is rewrites and uploads. With b the
+    # merged bytes per non-empty flush and f such flushes a day, the file
+    # grows f / M times a day, each growth rewriting it locally and the next
+    # publish uploading it once; a finished file takes about
+    # `target_compact_size` / (M * b) rewrites averaging half the target
+    # each, about (f / M) * `target_compact_size` / 2 a day once it cycles.
+    # Set it only where the target takes more than M flushes to fill;
+    # otherwise it adds uploads and removes no files.
+    #
+    # None never grows by count, and swaps the in-progress file once it is
+    # finished, which is the behaviour before the setting existed.
+    compact_max_files: int | None = None
+
     def validate_upload(self) -> None:
         """Refuse unsupported upload policy before any file is sent."""
         if (
@@ -373,6 +406,7 @@ class LogConfig:
                 "compression": self.compression,
                 "upload_concurrency": self.upload_concurrency,
                 "upload_part_size": self.upload_part_size,
+                "compact_max_files": self.compact_max_files,
             }
         )
 
@@ -454,4 +488,5 @@ class LogConfig:
                 "upload_concurrency", defaults.upload_concurrency
             ),
             upload_part_size=raw.get("upload_part_size", defaults.upload_part_size),
+            compact_max_files=raw.get("compact_max_files", defaults.compact_max_files),
         )
